@@ -1,0 +1,32 @@
+[package]
+name = "medipulator"
+version = "0.1.0"
+edition = "2024"
+description = "Shrink, trim, convert, caption and send video and sound"
+
+[dependencies]
+# Speech (subtitles, transcripts): the same models and versions as Dictate.
+ort = "=2.0.0-rc.15"
+# Passwords, in each system's own keyring.
+keyring = "4.2"
+parakeet-rs = "0.4.4"
+anyhow = "1.0.105"
+async-channel = "2.5.0"
+cpal = "0.18"
+gpui = "0.2.2"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+
+[build-dependencies]
+# The Windows icon.
+winresource = "0.1"
+
+# gpui 0.2.2 depends (via zed-async-tar) on xattr 0.2.3, which no longer
+# builds against current libc. This local copy (from Dictate) only swaps
+# ENOATTR for ENODATA.
+[patch.crates-io]
+xattr = { path = "patches/xattr" }
+
+[profile.release]
+debug = "line-tables-only"

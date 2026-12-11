@@ -1,0 +1,274 @@
+//! Medipulator: a gentle front end to ffmpeg.
+// On Windows a released build opens no console window beside its own.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+//!
+//!     medipulator [FILES…]              the studio window
+//!     medipulator run VERB FILES…       just the little progress bubble
+//!     medipulator run send:NAME FILES…  hand files to an upload script
+//!     medipulator install               add it to the app grid and Nautilus's menu
+//!
+//! VERB is one of: shrink, whatsapp, email, discord, instagram, youtube, archive,\n              mp4, mp3, wav, loop, webp.
+
+mod batch;
+mod bubble;
+mod dest;
+mod field;
+mod frames;
+mod hw;
+mod job;
+mod media;
+mod mini;
+mod desktop;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod nautilus;
+mod platform;
+mod paint;
+mod player;
+mod speech;
+mod studio;
+mod verbs;
+mod wave;
+
+use std::path::PathBuf;
+
+use gpui::{
+    App, AppContext as _, Application, Bounds, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
+    WindowOptions, px, size,
+};
+
+use job::Action;
+
+const USAGE: &str = "\
+medipulator [FILES…]              the studio window
+medipulator run VERB FILES…       just the little progress bubble
+medipulator run send:NAME FILES…  hand files to an upload script
+medipulator install               add it to the app grid and Nautilus's menu
+
+VERB is one of: shrink, whatsapp, email, discord, instagram, youtube, archive,\n              mp4, mp3, wav, loop, webp.
+";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !matches!(args.first().map(String::as_str), Some("install" | "install-nautilus")) {
+        desktop::refresh();
+        hw::warm_up();
+    }
+    match args.first().map(String::as_str) {
+        Some("install" | "install-nautilus") => {
+            if let Err(e) = desktop::install() {
+                eprintln!("medipulator: {e:#}");
+                std::process::exit(1);
+            }
+        }
+        Some("-h" | "--help") => print!("{USAGE}"),
+        // For trying things without a window: runs a verb, printing progress.
+        Some("do") => {
+            let action = args.get(1).and_then(|a| parse_action(a)).expect("do what?");
+            for path in &args[2..] {
+                let rx = job::spawn(PathBuf::from(path), action.clone());
+                while let Ok(update) = rx.recv_blocking() {
+                    match update {
+                        job::Update::Progress(Some(p)) => eprint!("\r{path}: {:>3.0}%", p * 100.0),
+                        job::Update::Progress(None) => eprint!("\r{path}: …"),
+                        job::Update::Done(Ok(out)) => eprintln!("\r{path}: done → {}", out.display()),
+                        job::Update::Done(Err(e)) => eprintln!("\r{path}: failed: {e}"),
+                        job::Update::Link(l) => eprintln!("\r{path}: at {l}"),
+                    }
+                }
+            }
+        }
+        // For trying joins: medipulator join FILE[@START-END] ...
+        Some("join") => {
+            let parts = args[1..]
+                .iter()
+                .map(|a| match a.rsplit_once('@').and_then(|(p, r)| Some((p, r.split_once('-')?))) {
+                    Some((p, (s, e))) => {
+                        (PathBuf::from(p), verbs::Trim { start: s.parse().unwrap(), end: Some(e.parse().unwrap()) })
+                    }
+                    None => (PathBuf::from(a), verbs::Trim::default()),
+                })
+                .collect::<Vec<_>>();
+            let rx = job::spawn(parts[0].0.clone(), job::Action::Join(parts));
+            while let Ok(update) = rx.recv_blocking() {
+                match update {
+                    job::Update::Progress(p) => eprint!("\rjoin: {:>3.0}%", p.unwrap_or(0.0) * 100.0),
+                    job::Update::Done(Ok(out)) => eprintln!("\rjoin: done → {}", out.display()),
+                    job::Update::Done(Err(e)) => eprintln!("\rjoin: failed: {e}"),
+                    job::Update::Link(_) => {}
+                }
+            }
+        }
+        // For trying previews: medipulator preview VERB FILE OUTDIR
+        Some("preview") => {
+            let verb = verbs::Verb::parse(&args[1]).expect("verb");
+            let m = media::probe(std::path::Path::new(&args[2])).expect("probe");
+            let trim = verbs::Trim::default();
+            let s = job::sample(&m, verb, &trim, None).expect("sample");
+            println!("sample {} bytes, estimate {}", s.bytes, media::human_size(s.estimate(&m, &trim)));
+            let made = media::probe(&s.path).expect("probe sample");
+            for (name, view) in [("whole", frames::View::Whole), ("actual", frames::View::Actual)] {
+                let mid = s.secs / 2.0;
+                let (b, a) = frames::compare_pair(&m.path, s.at + mid, &s.path, mid, (m.width, m.height), (made.width, made.height), view, 880, 480).expect("pair");
+                for (tag, p) in [("before", b), ("after", a)] {
+                    image::RgbImage::from_raw(p.w as u32, p.h as u32, p.rgb).unwrap().save(format!("{}/{name}-{tag}.png", args[3])).unwrap();
+                }
+            }
+        }
+        // For trying playback: medipulator playtest FILE SECONDS (no sound)
+        Some("audio-info") => player::audio_info(),
+        // For trying stopping: medipulator stoptest VERB FILE SECS
+        Some("stoptest") => {
+            let action = parse_action(&args[1]).expect("verb");
+            let (rx, stop) = job::spawn_named(PathBuf::from(&args[2]), action, Some("stoptest result".into()));
+            let after: f64 = args[3].parse().unwrap();
+            let started = std::time::Instant::now();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs_f64(after));
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            while let Ok(update) = rx.recv_blocking() {
+                if let job::Update::Done(r) = update {
+                    println!("{r:?} after {:.2}s", started.elapsed().as_secs_f64());
+                }
+            }
+        }
+        // For trying places: medipulator placetest NAME [PASSWORD]
+        // Fetches the model's small vocab file into DIR (tries the downloader).
+        Some("fetchtest") => {
+            let to = std::path::Path::new(&args[1]).join("vocab.txt");
+            let r = speech::download(&format!("{}/vocab.txt", speech::MODEL_URL), &to, |f| eprint!("\r{:.0}%", f * 100.0));
+            println!("\n{r:?} {:?}", std::fs::metadata(&to).map(|m| m.len()));
+        }
+        Some("placetest") => {
+            let d = dest::load().into_iter().find(|d| d.name == args[1]).expect("no such place");
+            println!("{:?}", d.test(args.get(2).map(String::as_str)));
+        }
+        Some("playtest") => {
+            let mut m = media::probe(std::path::Path::new(&args[1])).expect("probe");
+            // Silent unless asked (it would play through the speakers).
+            m.has_audio &= std::env::var("MEDIPULATOR_SOUND").is_ok_and(|v| v == "1");
+            let secs: f64 = args[2].parse().unwrap();
+            let (w, h) = player::fit(m.width, m.height, 1600.0, 900.0);
+            // As in the studio: the proxy decodes in the background meanwhile.
+            let busy = player::Proxy::start(m.path.clone(), m.width, m.height, m.duration, m.rotated);
+            let started = std::time::Instant::now();
+            let mut p = player::Player::start(&m, 0.0, w, h).expect("player");
+            let (mut shown, mut first) = (0, None);
+            while started.elapsed().as_secs_f64() < secs {
+                if p.picture().is_some() {
+                    shown += 1;
+                    first.get_or_insert(started.elapsed().as_secs_f64());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+            println!(
+                "{w}x{h}: first picture after {:.2}s, {shown} pictures in {secs}s, clock at {:.2}s",
+                first.unwrap_or(-1.0),
+                p.position()
+            );
+            println!("audio (calls, samples asked, starved calls, queued): {:?}", p.audio_stats());
+            busy.stop();
+            drop(p);
+            let proxy = player::Proxy::start(m.path.clone(), m.width, m.height, m.duration, m.rotated);
+            let t = std::time::Instant::now();
+            while t.elapsed().as_secs_f64() < 20.0 && proxy.frames.lock().unwrap().len() < (m.duration * proxy.fps) as usize - 1 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            println!("proxy: {} frames at {:.1} fps in {:.1}s", proxy.frames.lock().unwrap().len(), proxy.fps, t.elapsed().as_secs_f64());
+        }
+        // For trying looks: medipulator wave-png INPUT OUT.png W H PLAYHEAD_SECS T
+        Some("wave-png") => {
+            let n = |i: usize, d: f64| args.get(i).and_then(|a| a.parse().ok()).unwrap_or(d);
+            wave::write_png(&args[1], &args[2], n(3, 1600.0) as usize, n(4, 160.0) as usize, n(5, 10.0), n(6, 1.0) as f32)
+                .expect("wave");
+        }
+        // For trying looks: medipulator bubble-png OUT.png FILL HUE
+        Some("icon-png") => {
+            bubble::write_icon(&args[1], args.get(2).and_then(|a| a.parse().ok()).unwrap_or(512)).expect("png");
+        }
+        Some("bubble-png") => {
+            let arg = |i: usize, d: f32| args.get(i).and_then(|a| a.parse().ok()).unwrap_or(d);
+            bubble::write_png(&args[1], 0.3, arg(3, 0.62), 2.0, 0.1, 0.25, arg(2, 0.5)).expect("png");
+        }
+        Some("run") => {
+            let Some(action) = args.get(1).and_then(|a| parse_action(a)) else {
+                eprintln!("medipulator: run what? (see --help)");
+                std::process::exit(2);
+            };
+            let paths: Vec<PathBuf> = args[2..].iter().map(PathBuf::from).collect();
+            if paths.is_empty() {
+                eprintln!("medipulator: no files given");
+                std::process::exit(2);
+            }
+            Application::new().run(move |cx: &mut App| open_mini(paths, action, cx));
+        }
+        _ => {
+            let paths: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
+            Application::new().run(move |cx: &mut App| {
+                quit_when_last_window_closes(cx);
+                open_studio(paths, cx);
+            });
+        }
+    }
+}
+
+fn parse_action(s: &str) -> Option<Action> {
+    if let Some(name) = s.strip_prefix("send:") {
+        let name = name.to_lowercase();
+        let places = dest::load();
+        let exact = places.iter().position(|d| d.name.to_lowercase() == name);
+        let found = exact.or_else(|| places.iter().position(|d| d.name.to_lowercase().contains(&name)));
+        return found.map(|i| places[i].clone()).map(|dest| {
+            Action::Send(job::Sending { dest, details: Default::default(), first: None })
+        });
+    }
+    verbs::Verb::parse(s).map(|v| Action::Verb(v, verbs::Trim::default()))
+}
+
+fn quit_when_last_window_closes(cx: &mut App) {
+    cx.on_window_closed(|cx| {
+        if cx.windows().is_empty() {
+            cx.quit();
+        }
+    })
+    .detach();
+}
+
+pub fn open_studio(paths: Vec<PathBuf>, cx: &mut App) {
+    // It opens at its full size if it has files, or as just the bubble; it
+    // resizes itself as files come and go (see Studio::fit_window).
+    let (w, h) = if paths.is_empty() { studio::COMPACT } else { studio::full_size(cx) };
+    let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            app_id: Some("medipulator".into()),
+            window_background: WindowBackgroundAppearance::Transparent,
+            window_decorations: Some(WindowDecorations::Client),
+            titlebar: None,
+            ..Default::default()
+        },
+        |window, cx| cx.new(|cx| studio::Studio::new(paths, window, cx)),
+    )
+    .expect("couldn't open the studio window");
+}
+
+fn open_mini(paths: Vec<PathBuf>, action: Action, cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(mini::SIZE.0), px(mini::SIZE.1)), cx);
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            app_id: Some("medipulator-bubble".into()),
+            window_background: WindowBackgroundAppearance::Transparent,
+            window_decorations: Some(WindowDecorations::Client),
+            focus: false,
+            ..Default::default()
+        },
+        |_, cx| cx.new(|cx| mini::Mini::new(paths, action, cx)),
+    )
+    .expect("couldn't open the bubble");
+}
+
+pub fn notify(title: &str, body: &str) {
+    platform::notify(title, body);
+}
