@@ -215,7 +215,7 @@ This machine can't build for Windows (no Windows Rust std) or macOS (no SDK; GPU
   - `packaging/linux/package.sh` makes a tarball (tested).
   - `packaging/macos/bundle.sh` + `Info.plist` makes an .app with an ad-hoc signature, then a .dmg; ffmpeg comes from Homebrew.
   - `packaging/windows/package.ps1` makes a zip with BtbN's GPL ffmpeg/ffprobe beside the exe.
-- **`.github/workflows/build.yml`:** ubuntu-24.04, macos-14 (arm64) and windows-latest. Artifacts are uploaded; a `v*` tag makes a draft release.
+- **`.github/workflows/build.yml`:** ubuntu-24.04, macos-latest (arm64) and windows-latest. Artifacts are uploaded; a `v*` tag makes a draft release.
 - **Known gaps:**
   - No VideoToolbox route on the Mac, so the presets use x264 there (slower).
   - Files dropped on the Dock icon aren't handled (GPUI open-urls isn't wired); dropping on the window works.

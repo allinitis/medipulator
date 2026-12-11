@@ -1,4 +1,4 @@
-# Builds Medipulator for Linux, macOS (Apple silicon) and Windows, on
+# Builds Medipulator for Linux, macOS (Apple silicon, the newest runner) and Windows, on
 # GitHub's machines. Runs on every push to main and by hand (Actions → Build
 # → Run workflow); the packages are under the run's Artifacts. A tag like
 # v0.2.0 also makes a draft release with them.
@@ -19,7 +19,7 @@ jobs:
           - os: ubuntu-24.04
             package: sh packaging/linux/package.sh
             files: target/package/*.tar.gz
-          - os: macos-14
+          - os: macos-latest
             package: sh packaging/macos/bundle.sh
             files: target/package/*.dmg
           - os: windows-latest
@@ -27,7 +27,7 @@ jobs:
             files: target/package/*.zip
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Linux libraries
@@ -40,7 +40,7 @@ jobs:
       - run: cargo build --release
       - name: Package
         run: ${{ matrix.package }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: medipulator-${{ runner.os }}
           path: ${{ matrix.files }}
