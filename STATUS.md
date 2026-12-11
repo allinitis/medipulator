@@ -202,7 +202,7 @@ The user wanted the upload GTK (zenity) dialogs inside the app, plus add/edit pl
 
 ## Mac/Windows packaging, part 1 (11–12 Dec)
 
-This machine can't build for Windows (no Windows Rust std) or macOS (no SDK; GPUI needs Metal), so the builds are set up for GitHub Actions. **They have never run yet**: that needs a GitHub repo and a push, which is the user's call (no commits yet).
+This machine can't build for Windows (no Windows Rust std) or macOS (no SDK; GPUI needs Metal), so the builds are set up for GitHub Actions. Repo: private, github.com/allinitis/medipulator (pushed 11 Dec with the user's go-ahead). **Run 48880836595 is all green:** the Linux tarball (60 MB zipped artifact), the macOS .dmg (arm64, 16 MB) and the Windows zip with ffmpeg (149 MB). They were built and packaged, but nobody has run them on a Mac or a Windows PC yet. The first run's macOS job failed only because `macos-14` was retired; it's now `macos-latest`.
 
 - **`platform.rs`:** everything that differs between systems lives here.
   - `tool()`/`tool_low()` find ffmpeg/ffprobe beside the binary, in `bin/`, in `../Resources/bin`, or (on macOS) in Homebrew's folders, else PATH. Background work is `nice` on unix and BELOW_NORMAL on Windows, with no console flash on Windows.
