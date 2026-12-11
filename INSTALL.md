@@ -1,175 +1,131 @@
 # Installing Medipulator
 
-The repository is private, so each machine signs in to GitHub once with the
-`gh` command, then downloads a ready-made build (or builds from source).
+## Linux and macOS: one command
 
-GitHub keeps the ready-made builds for 90 days. Every push to `main` makes
-fresh ones, and the commands below always fetch the newest build that worked.
+```sh
+curl -fsSL https://raw.githubusercontent.com/allinitis/medipulator/main/install.sh | sh
+```
+
+It downloads the latest release and installs it for you, without `sudo`:
+
+- **Linux:** in the app grid, in Nautilus (right-click → Scripts →
+  Medipulator), and as `medipulator` in the terminal.
+- **macOS:** in Applications.
+
+Run the same command again to update.
+
+It doesn't install ffmpeg itself. If ffmpeg is missing (or, on Fedora, is
+the cut-down `ffmpeg-free`), it prints the commands that fix that.
+
+To read the script first, see [install.sh](install.sh).
+
+## Windows
+
+Download **Medipulator-windows.zip** from the
+[latest release](https://github.com/allinitis/medipulator/releases/latest),
+unzip it anywhere, and run `Medipulator.exe`. ffmpeg is included.
+
+Windows warns about an unknown publisher the first time: click
+**More info → Run anyway**.
 
 ---
 
-## Linux (Fedora)
+## ffmpeg
 
-### 1. GitHub sign-in and the full ffmpeg
-
-```sh
-sudo dnf install gh
-gh auth login --web --git-protocol https
-```
-
-Fedora's own ffmpeg (`ffmpeg-free`) leaves out the H.264 encoder most presets
-use. Swap it for RPM Fusion's full one:
+**Fedora:** Fedora's own `ffmpeg-free` can't make H.264, which most presets
+use. Swap in RPM Fusion's full ffmpeg:
 
 ```sh
 sudo dnf install https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm
-sudo dnf swap ffmpeg-free ffmpeg --allowerasing
+sudo dnf swap ffmpeg-free ffmpeg --allowerasing    # or: sudo dnf install ffmpeg
 ```
 
-### 2a. The ready-made build (Fedora 40 or newer)
+**Ubuntu / Debian:** `sudo apt install ffmpeg`
+
+**macOS:** install Homebrew from [brew.sh](https://brew.sh), then:
 
 ```sh
-mkdir -p ~/Apps && cd ~/Apps
-RUN=$(gh run list -R allinitis/medipulator -w Build -s success -L 1 --json databaseId -q '.[0].databaseId')
-gh run download "$RUN" -R allinitis/medipulator -n medipulator-Linux
-tar xzf medipulator-*-linux-x86_64.tar.gz
-cd medipulator-*-linux-x86_64
-./medipulator install
+brew install ffmpeg
 ```
 
-Medipulator is now in the app grid, and in Nautilus under right-click →
-Scripts → Medipulator.
+## Which systems
 
-`install` remembers where the program lives, so keep the folder where it is.
-If you move it, run `./medipulator install` again.
+- **Linux:** x86_64 with glibc 2.39 or newer (Fedora 40+, Ubuntu 24.04+).
+  For older ones, build it yourself (below).
+- **macOS:** Apple silicon (M1 or newer).
+- **Windows:** 10 or 11, 64-bit.
 
-The build is made on Ubuntu 24.04. If it says `GLIBC_2.39 not found`, that
-Fedora is too old for it: use 2b.
+---
 
-### 2b. Build it on the machine (any version)
+## Building it yourself
+
+### Linux (Fedora)
 
 ```sh
 sudo dnf install git rust cargo gcc pkgconf-pkg-config \
   libxkbcommon-devel libxkbcommon-x11-devel wayland-devel libxcb-devel \
   vulkan-loader-devel alsa-lib-devel fontconfig-devel freetype-devel \
   dbus-devel openssl-devel
-gh repo clone allinitis/medipulator ~/Documents/PROJECTS/Medipulator
+git clone https://github.com/allinitis/medipulator ~/Documents/PROJECTS/Medipulator
 cd ~/Documents/PROJECTS/Medipulator
 cargo build --release              # 5–15 minutes the first time
 target/release/medipulator install
 ```
 
-To update it later:
+To update: `git pull && cargo build --release`.
 
-```sh
-cd ~/Documents/PROJECTS/Medipulator && git pull && cargo build --release
-```
-
-### Where things live on Linux
-
-| What | Where |
-|---|---|
-| Places to send to | `~/.config/medipulator/destinations.json` |
-| Passwords | GNOME Keyring (Passwords and Keys app) |
-| Speech model | `~/.local/share/medipulator/models/parakeet-tdt-v2` |
-
----
-
-## macOS (Apple silicon: M1 or newer)
-
-### 1. Homebrew, ffmpeg and GitHub sign-in
-
-If Homebrew isn't installed yet (see https://brew.sh):
-
-```sh
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-```
-
-Then:
-
-```sh
-brew install ffmpeg gh
-gh auth login --web --git-protocol https
-```
-
-### 2a. The ready-made build
-
-```sh
-cd ~/Downloads
-RUN=$(gh run list -R allinitis/medipulator -w Build -s success -L 1 --json databaseId -q '.[0].databaseId')
-gh run download "$RUN" -R allinitis/medipulator -n medipulator-macOS
-open Medipulator-*-macos.dmg
-```
-
-Drag **Medipulator** into **Applications**.
-
-The app isn't signed with an Apple developer account. If macOS refuses to
-open it the first time, either:
-
-- go to System Settings → Privacy & Security, scroll down, and click
-  **Open Anyway**; or
-- in Terminal, run:
-
-  ```sh
-  xattr -dr com.apple.quarantine /Applications/Medipulator.app
-  ```
-
-To update, download again the same way and replace the app in Applications.
-
-### 2b. Build it on the Mac
+### macOS
 
 This needs Xcode itself, from the App Store, not only its command line
-tools, because the graphics compile through Metal. Then:
+tools, because the graphics compile through Metal.
 
 ```sh
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-gh repo clone allinitis/medipulator ~/Documents/PROJECTS/Medipulator
+git clone https://github.com/allinitis/medipulator ~/Documents/PROJECTS/Medipulator
 cd ~/Documents/PROJECTS/Medipulator
 cargo build --release
 sh packaging/macos/bundle.sh       # makes target/package/Medipulator.app and a .dmg
 cp -R target/package/Medipulator.app /Applications/
 ```
 
-### Where things live on macOS
-
-| What | Where |
-|---|---|
-| Places to send to | `~/Library/Application Support/Medipulator/destinations.json` |
-| Passwords | Keychain (Keychain Access app, under "medipulator") |
-| Speech model | `~/Library/Application Support/Medipulator/models/parakeet-tdt-v2` |
-
-### What's different on the Mac (for now)
-
-- **Opening files:** no right-click menu in Finder. Drag files onto the
-  Medipulator window; dropping them on its Dock icon doesn't work yet.
-- **Speed:** no graphics-card encoding, so presets encode on the processor
-  and are slower than on an NVIDIA PC.
-
 ---
 
-## Both systems
+## Where things live
 
-### Speech model
+| What | Linux | macOS | Windows |
+|---|---|---|---|
+| The app (via install.sh) | `~/.local/share/medipulator/app` | `/Applications/Medipulator.app` | where you unzipped it |
+| Places to send to | `~/.config/medipulator/destinations.json` | `~/Library/Application Support/Medipulator/destinations.json` | `%APPDATA%\Medipulator\destinations.json` |
+| Passwords | the keyring (Passwords and Keys) | Keychain | Credential Manager |
+| Speech model | `~/.local/share/medipulator/models` | `~/Library/Application Support/Medipulator/models` | `%LOCALAPPDATA%\Medipulator\models` |
 
-Subtitles, captions and transcripts download it the first time they're used
-(about 660 MB; the droplets say so). To skip the download, copy the
-`parakeet-tdt-v2` folder from a machine that has it into the "Speech model"
-folder above.
+- **Speech model:** subtitles, captions and transcripts download it the
+  first time they're used (about 660 MB). To skip the download, copy the
+  `parakeet-tdt-v2` folder from a machine that has it.
+- **Places:** copying `destinations.json` between machines brings your
+  places along. Passwords stay in each machine's keyring, so enter them
+  again with ✎.
 
-### Places to send to
+## Removing it
 
-Copy `destinations.json` between machines (see the tables above).
-Passwords stay in each machine's keyring: enter them again with ✎ on each
-place.
+**Linux:**
 
-### AllinGallery
+```sh
+rm -rf ~/.local/share/medipulator ~/.local/bin/medipulator \
+  ~/.local/share/applications/medipulator.desktop \
+  ~/.local/share/icons/hicolor/512x512/apps/medipulator.png \
+  ~/.local/share/nautilus/scripts/Medipulator
+```
 
-It only appears if its uploader is at
-`~/Documents/PROJECTS/AllinGallery/scripts/desktop/alg-upload.mjs`, and it
-needs `node`. On a Mac: `brew install node`.
+This also removes the downloaded speech model. Your places stay in
+`~/.config/medipulator`.
 
-### If something's wrong
+**macOS:** drag Medipulator from Applications to the Bin.
 
-Run Medipulator from a terminal to see its messages:
+## If something's wrong
 
-- Linux: `~/Apps/medipulator-*/medipulator`
-- macOS: `/Applications/Medipulator.app/Contents/MacOS/medipulator`
+Run it from a terminal to see its messages:
+
+- **Linux:** `medipulator`
+- **macOS:** `/Applications/Medipulator.app/Contents/MacOS/medipulator`
+- **Windows:** `Medipulator.exe` from a Command Prompt

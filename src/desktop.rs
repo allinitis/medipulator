@@ -15,9 +15,7 @@ pub fn refresh() {
 pub fn install() -> Result<()> {
     use anyhow::Context as _;
     let exe = std::env::current_exe()?.canonicalize()?;
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| crate::platform::home().join(".local/share"));
+    let data = crate::platform::xdg_data();
     let icon_dir = data.join("icons/hicolor/512x512/apps");
     std::fs::create_dir_all(&icon_dir)?;
     std::fs::write(icon_dir.join("medipulator.png"), ICON).context("writing the icon")?;

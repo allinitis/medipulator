@@ -475,9 +475,7 @@ fn run_with_progress(mut cmd: Command, length: f64, mut progress: impl FnMut(f32
 }
 
 pub fn nautilus_scripts_dir() -> PathBuf {
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
+    let data = crate::platform::xdg_data();
     data.join("nautilus/scripts")
 }
 

@@ -171,8 +171,8 @@ pub fn notify(title: &str, body: &str) {
 
 /// Where settings go.
 pub fn config_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("XDG_CONFIG_HOME") {
-        return PathBuf::from(d).join("medipulator");
+    if let Some(d) = xdg("XDG_CONFIG_HOME") {
+        return d.join("medipulator");
     }
     #[cfg(target_os = "macos")]
     return home().join("Library/Application Support/Medipulator");
@@ -189,10 +189,18 @@ pub fn data_dir() -> PathBuf {
     #[cfg(windows)]
     return std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(home).join("Medipulator");
     #[cfg(all(unix, not(target_os = "macos")))]
-    return std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home().join(".local/share"))
-        .join("medipulator");
+    return xdg_data().join("medipulator");
+}
+
+/// An XDG folder variable, if it's set to something (empty counts as unset,
+/// as the spec says).
+pub fn xdg(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// ~/.local/share, or wherever XDG_DATA_HOME says.
+pub fn xdg_data() -> PathBuf {
+    xdg("XDG_DATA_HOME").unwrap_or_else(|| home().join(".local/share"))
 }
 
 pub fn home() -> PathBuf {

@@ -4,7 +4,8 @@
 set -eu
 cd "$(dirname "$0")/../.."
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-NAME="medipulator-$VERSION-linux-$(uname -m)"
+# A fixed name, so "the latest release" always has it at the same address.
+NAME="medipulator-linux-$(uname -m)"
 OUT=target/package
 rm -rf "$OUT/$NAME" && mkdir -p "$OUT/$NAME"
 cp target/release/medipulator "$OUT/$NAME/"

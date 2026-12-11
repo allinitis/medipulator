@@ -10,6 +10,10 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+# Making the draft release needs to write to the repository.
+permissions:
+  contents: write
+
 jobs:
   build:
     strategy:

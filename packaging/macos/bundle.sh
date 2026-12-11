@@ -14,6 +14,8 @@ cp packaging/icons/medipulator.icns "$APP/Contents/Resources/"
 sed "s/VERSION/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
 # An ad-hoc signature: needed to run on Apple silicon at all.
 codesign --force --deep --sign - "$APP"
-rm -f "$OUT/Medipulator-$VERSION-macos.dmg"
-hdiutil create -volname Medipulator -srcfolder "$APP" -ov -format UDZO "$OUT/Medipulator-$VERSION-macos.dmg"
-echo "$OUT/Medipulator-$VERSION-macos.dmg"
+# A fixed name, so "the latest release" always has it at the same address.
+DMG="$OUT/Medipulator-macos-$(uname -m).dmg"
+rm -f "$DMG"
+hdiutil create -volname Medipulator -srcfolder "$APP" -ov -format UDZO "$DMG"
+echo "$DMG"

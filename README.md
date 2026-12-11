@@ -20,7 +20,20 @@ wherever it needs to go. The controls fade away when you're watching.
 It's written in Rust with [GPUI](https://www.gpui.rs) and runs on Linux, macOS
 and Windows. **This is an early test version.** See [Testing](#testing).
 
-To install it, see **[INSTALL.md](INSTALL.md)**.
+## Install
+
+**Linux and macOS:**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/allinitis/medipulator/main/install.sh | sh
+```
+
+**Windows:** download **Medipulator-windows.zip** from the
+[latest release](https://github.com/allinitis/medipulator/releases/latest),
+unzip it, and run `Medipulator.exe`.
+
+It needs [ffmpeg](https://ffmpeg.org) (included on Windows). For details, other
+systems and building it yourself, see **[INSTALL.md](INSTALL.md)**.
 
 <p align="center">
   <img src="docs/screenshots/studio.png" width="820" alt="The studio: a video in the bubble, presets on the left with their sizes, conversions on the right, the filmstrip below">
