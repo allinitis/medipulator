@@ -22,6 +22,10 @@ and Windows. **This is an early test version.** See [Testing](#testing).
 
 To install it, see **[INSTALL.md](INSTALL.md)**.
 
+<p align="center">
+  <img src="docs/screenshots/studio.png" width="820" alt="The studio: a video in the bubble, presets on the left with their sizes, conversions on the right, the filmstrip below">
+</p>
+
 ---
 
 ## What it does
@@ -43,6 +47,10 @@ encoding a few real seconds of your video in that preset, not by guessing.
 **Compare quality** (or **C**) shows the original beside that sample, 1:1 at
 the spot with the most detail. **Z** switches between the close-up and the
 whole frame.
+
+<p align="center">
+  <img src="docs/screenshots/compare.png" width="640" alt="Compare quality: the original on the left of the line, the Discord version on the right">
+</p>
 
 ### Into…: other kinds of file
 
@@ -69,6 +77,16 @@ downloads once, the first time you use one of them (about 660 MB).
   is copied for you. Clicking the finished job opens it.
 - **AllinGallery:** a card asks for the title, tags and caption first.
 
+<p align="center">
+  <img src="docs/screenshots/new-place.png" width="560" alt="The new place card: kind, name, server, user, password, folder and web link">
+</p>
+
+### Opening files
+
+Drop files or folders on the bubble. Clicking it opens a chooser for
+**files**; **Shift+click** (or **Ctrl+Shift+O**) chooses a **folder**. From a
+folder, only video, sound and pictures are taken.
+
 ### Trimming and the theatre
 
 - **Trimming:** drag the ends of the filmstrip. Press **Space** to watch.
@@ -76,9 +94,13 @@ downloads once, the first time you use one of them (about 660 MB).
   **I** and **O** set the start and end at the playhead. **←/→** step by a
   second (**Shift** for five), and **Esc** comes back.
 
+<p align="center">
+  <img src="docs/screenshots/theatre.jpg" width="820" alt="The theatre: the video fills the window, with the filmstrip and a glowing waveform along the bottom">
+</p>
+
 ### Several files at once
 
-Drop more files and they line up as chips at the top. **Tab** moves between
+Drop more files and they line up as chips along the top of the window. **Tab** moves between
 them, **Ctrl+←/→** reorders them, and × removes one. A preset applies to
 every file it fits; "2 of 3" on a preset means one of the files isn't
 suitable for it.
@@ -118,6 +140,7 @@ that menu, and each opens just the little progress bubble.
 | **Tab / Shift+Tab** | next / previous file |
 | **Ctrl+← / Ctrl+→** | move the chosen file earlier / later |
 | **Ctrl+O** | choose files |
+| **Ctrl+Shift+O** | choose a folder |
 | **Backspace** | clear everything |
 
 ---

@@ -201,6 +201,8 @@ pub struct Studio {
     /// Where a press on the bubble began (a drag moves the window; a click
     /// acts).
     press: Option<Point<Pixels>>,
+    /// Shift held at that press: a click then chooses a folder.
+    press_shift: bool,
     cache: paint::Cache,
     task_caches: Vec<paint::Cache>,
     cleared_upto: usize,
@@ -275,6 +277,7 @@ impl Studio {
             hovered: None,
             bubble_hovered: false,
             press: None,
+            press_shift: false,
             cache: Default::default(),
             task_caches: Vec::new(),
             cleared_upto: 0,
@@ -506,10 +509,12 @@ impl Studio {
         self.on_files_changed(cx);
     }
 
-    fn choose_files(&mut self, cx: &mut Context<Self>) {
+    /// The system's chooser: files, or (`folder`) folders. (Linux's can't
+    /// offer both at once: asked for both, it shows only folders.)
+    fn choose_files(&mut self, folder: bool, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: true,
+            files: !folder,
+            directories: folder,
             multiple: true,
             prompt: Some("Choose".into()),
         });
@@ -1290,7 +1295,10 @@ impl Render for Studio {
                     }))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, ev: &MouseDownEvent, _, _| this.press = Some(ev.position)),
+                        cx.listener(|this, ev: &MouseDownEvent, _, _| {
+                            this.press = Some(ev.position);
+                            this.press_shift = ev.modifiers.shift;
+                        }),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         if this.press.take().is_none() {
@@ -1303,7 +1311,7 @@ impl Render for Studio {
                         } else if this.compare.is_some() {
                             this.compare = None;
                         } else if this.files.is_empty() {
-                            this.choose_files(cx);
+                            this.choose_files(this.press_shift, cx);
                         } else if this.selected.is_some() {
                             this.start(cx);
                         }
@@ -1322,7 +1330,10 @@ impl Render for Studio {
             } else {
                 if calm > 0.0 {
                     let base_radius = COMPACT_RADIUS + (RADIUS - COMPACT_RADIUS) * reveal;
-                    root = root.child(self.header(w, by, base_radius, shown * calm, cx));
+                    root = root.child(self.header(w, by, base_radius, shown * calm));
+                    if let Some(tray) = self.tray(w, cx) {
+                        root = root.child(div().opacity(shown * calm).child(tray));
+                    }
                     root = root.children(self.droplets(bx, by, reveal, shown * calm, cx));
                     root = root.children(self.action_row(bx, by, shown * calm, cx));
                 }
@@ -1420,7 +1431,7 @@ impl Studio {
             "z" if self.compare.is_some() => self.toggle_compare_view(cx),
             "c" if self.selected.is_some() && self.compare.is_none() => self.open_compare(cx),
             "backspace" | "delete" => self.clear(cx),
-            "o" if ev.keystroke.modifiers.control => self.choose_files(cx),
+            "o" if ev.keystroke.modifiers.control => self.choose_files(ev.keystroke.modifiers.shift, cx),
             _ => {}
         }
         cx.notify();
@@ -1462,13 +1473,13 @@ impl Studio {
     fn compact_extras(&self, bx: f32, by: f32, radius: f32, alpha: f32, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let dragging = cx.has_active_drag();
         let a = alpha * if self.bubble_hovered || dragging { 1.0 } else { 0.0 };
-        let hint = if dragging { "let go" } else { "drop · or click" };
+        let hint = if dragging { "let go" } else { "drop · click for files\nshift-click for a folder" };
         vec![
             div()
                 .absolute()
-                .left(px(bx - 80.0))
-                .top(px(by + radius * 0.42))
-                .w(px(160.0))
+                .left(px(bx - 110.0))
+                .top(px(by + radius * 0.36))
+                .w(px(220.0))
                 .text_center()
                 .text_size(px(11.5))
                 .font_family(FONT)
@@ -1498,9 +1509,8 @@ impl Studio {
         ]
     }
 
-    fn header(&self, w: f32, by: f32, radius: f32, shown: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn header(&self, w: f32, by: f32, radius: f32, shown: f32) -> impl IntoElement {
         let (title, detail) = self.summary();
-        let tray = self.tray(w, cx);
         div()
             .absolute()
             .top(px((by - radius - 108.0).max(26.0)))
@@ -1513,7 +1523,6 @@ impl Studio {
             .opacity(shown)
             .child(div().max_w(px(w * 0.4)).truncate().text_size(px(17.0)).text_color(white(0.88)).child(title))
             .child(div().text_size(px(12.5)).text_color(white(0.45)).child(detail))
-            .children(tray)
     }
 
     /// With several files: a chip for each. Click one to work on it (its
@@ -1522,15 +1531,26 @@ impl Studio {
         if self.files.len() < 2 {
             return None;
         }
-        const SHOWN: usize = 6;
-        // Keep the chosen one in view.
-        let first = self.focus.saturating_sub(SHOWN - 1);
+        // Along the top edge, like tabs, between "clear" and ×: clear of the
+        // droplets at any size. As many chips as fit; the chosen one always
+        // among them.
+        let room = w - 200.0;
+        let shown = (((room - 60.0) / 196.0) as usize).max(2);
+        let first = self.focus.saturating_sub(shown / 2).min(self.files.len().saturating_sub(shown));
         let accent = hsla(self.hue, 0.7, 0.68, 1.0);
-        let mut row = div().mt_2().max_w(px(w * 0.86)).flex().justify_center().gap_2();
+        let mut row = div()
+            .absolute()
+            .top(px(14.0))
+            .left(px(100.0))
+            .w(px(room))
+            .flex()
+            .justify_center()
+            .items_center()
+            .gap_2();
         if first > 0 {
             row = row.child(div().text_size(px(11.5)).text_color(white(0.35)).child(format!("+{first}")));
         }
-        for (i, f) in self.files.iter().enumerate().skip(first).take(SHOWN) {
+        for (i, f) in self.files.iter().enumerate().skip(first).take(shown) {
             let chosen = i == self.focus;
             let name = f.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let (dot, trimmed) = match &f.media {
@@ -1585,7 +1605,7 @@ impl Studio {
                     ),
             );
         }
-        let hidden = self.files.len().saturating_sub(first + SHOWN);
+        let hidden = self.files.len().saturating_sub(first + shown);
         if hidden > 0 {
             row = row.child(div().text_size(px(11.5)).text_color(white(0.35)).child(format!("+{hidden}")));
         }
@@ -2990,6 +3010,9 @@ fn expand(paths: Vec<PathBuf>) -> Vec<PathBuf> {
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| p.is_file() && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
+                // From a folder, only what looks like media (one by one,
+                // anything is tried).
+                .filter(|p| looks_like_media(p))
                 .collect();
             inside.sort();
             out.extend(inside);
@@ -2998,6 +3021,15 @@ fn expand(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+fn looks_like_media(p: &std::path::Path) -> bool {
+    const EXT: &[&str] = &[
+        "mp4", "m4v", "mov", "mkv", "webm", "avi", "mts", "m2ts", "mpg", "mpeg", "wmv", "flv", "3gp", "ts", "mxf",
+        "mp3", "m4a", "aac", "wav", "flac", "ogg", "oga", "opus", "wma", "aif", "aiff", "amr",
+        "jpg", "jpeg", "png", "webp", "heic", "heif", "avif", "gif", "tif", "tiff", "bmp",
+    ];
+    p.extension().is_some_and(|e| EXT.contains(&e.to_string_lossy().to_lowercase().as_str()))
 }
 
 /// Opens the file's folder in Files with the file selected.
