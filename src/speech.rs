@@ -209,7 +209,7 @@ pub fn words(audio: &[f32], mut progress: impl FnMut(f32)) -> Result<Vec<Word>> 
     Ok(out)
 }
 
-fn ort_env() -> Result<&'static parakeet_rs::ort::environment::Environment> {
+pub fn ort_env() -> Result<&'static parakeet_rs::ort::environment::Environment> {
     static ENV: std::sync::OnceLock<parakeet_rs::ort::environment::Environment> = std::sync::OnceLock::new();
     if let Some(env) = ENV.get() {
         return Ok(env);
@@ -423,8 +423,4 @@ pub fn keep_filter(spans: &[(f64, f64)], video: bool, audio: bool) -> Result<Str
         if audio { "[a]" } else { "" }
     );
     Ok(f)
-}
-
-pub fn kept(spans: &[(f64, f64)]) -> f64 {
-    spans.iter().map(|(a, b)| b - a).sum()
 }

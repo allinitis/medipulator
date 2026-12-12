@@ -9,7 +9,7 @@ description = "Shrink, trim, convert, caption and send video and sound"
 ort = "=2.0.0-rc.15"
 # Passwords, in each system's own keyring.
 keyring = "4.2"
-parakeet-rs = "0.4.4"
+parakeet-rs = { version = "0.4.4", features = ["sortformer"] }
 anyhow = "1.0.105"
 async-channel = "2.5.0"
 cpal = "0.18"

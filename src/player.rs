@@ -179,6 +179,11 @@ struct Audio {
     /// between the device's requests.
     moved_us: AtomicU64,
     epoch: Instant,
+    /// What's being heard (after the sound actions), left and right: the
+    /// highest peak since last read, and the mean square of the last
+    /// moment, as f32 bits.
+    peak: [std::sync::atomic::AtomicU32; 2],
+    power: [std::sync::atomic::AtomicU32; 2],
 }
 
 pub struct Player {
@@ -190,11 +195,23 @@ pub struct Player {
     stop: Arc<AtomicBool>,
     audio: Option<(Arc<Audio>, cpal::Stream, u32)>,
     started: Instant,
+    /// The filter the sound is decoded through (Clean up), if any: changing
+    /// it means starting again from where it is.
+    pub decode_filter: Option<String>,
 }
 
 impl Player {
-    /// Plays `m` from `from` seconds, pictures `w` × `h` (if it has any).
-    pub fn start(m: &Media, from: f64, w: usize, h: usize) -> Result<Self> {
+    /// Plays `m` from `from` seconds, pictures `w` × `h` (if it has any);
+    /// the sound decoded through `decode_filter`, then through `live`'s
+    /// effects as it plays.
+    pub fn start(
+        m: &Media,
+        from: f64,
+        w: usize,
+        h: usize,
+        live: Arc<crate::sound::Live>,
+        decode_filter: Option<String>,
+    ) -> Result<Self> {
         let (input, has_audio) = (m.path.as_path(), m.has_audio);
         let stop = Arc::new(AtomicBool::new(false));
         let mut children = Vec::new();
@@ -217,7 +234,7 @@ impl Player {
         }
 
         let audio = if has_audio {
-            match start_audio(input, from, &stop) {
+            match start_audio(input, from, &stop, live, decode_filter.as_deref()) {
                 Ok((audio, stream, rate, child)) => {
                     children.push(Arc::new(Mutex::new(Some(child))));
                     Some((audio, stream, rate))
@@ -230,7 +247,7 @@ impl Player {
         } else {
             None
         };
-        Ok(Self { from, pictures, next: None, children, stop, audio, started: Instant::now() })
+        Ok(Self { from, pictures, next: None, children, stop, audio, started: Instant::now(), decode_filter })
     }
 
     /// Where playback is, in seconds into the file. The sound is the clock;
@@ -239,6 +256,18 @@ impl Player {
         let (a, _, _) = self.audio.as_ref()?;
         let o = Ordering::Relaxed;
         Some((a.calls.load(o), a.asked.load(o), a.starved.load(o), a.queue.lock().unwrap().len()))
+    }
+
+    /// The meter: for left and right, (the highest peak since last asked,
+    /// the level of the last moment), both 0..1 (1 = full scale). None
+    /// without sound.
+    pub fn meter(&self) -> Option<[(f32, f32); 2]> {
+        let (a, _, _) = self.audio.as_ref()?;
+        Some(std::array::from_fn(|c| {
+            let peak = f32::from_bits(a.peak[c].swap(0, Ordering::Relaxed));
+            let power = f32::from_bits(a.power[c].load(Ordering::Relaxed));
+            (peak, power.sqrt())
+        }))
     }
 
     pub fn position(&self) -> f64 {
@@ -297,7 +326,13 @@ impl Drop for Player {
 
 type AudioParts = (Arc<Audio>, cpal::Stream, u32, Child);
 
-fn start_audio(input: &Path, from: f64, stop: &Arc<AtomicBool>) -> Result<AudioParts> {
+fn start_audio(
+    input: &Path,
+    from: f64,
+    stop: &Arc<AtomicBool>,
+    live: Arc<crate::sound::Live>,
+    decode_filter: Option<&str>,
+) -> Result<AudioParts> {
     let device = cpal::default_host().default_output_device().ok_or_else(|| anyhow!("no audio output device"))?;
     let config = device.default_output_config().context("reading the output config")?;
     let rate = config.sample_rate();
@@ -308,7 +343,9 @@ fn start_audio(input: &Path, from: f64, stop: &Arc<AtomicBool>) -> Result<AudioP
         .args(["-hide_banner", "-nostdin", "-loglevel", "error"])
         .args(["-ss", &format!("{from:.3}"), "-i"])
         .arg(input)
-        .args(["-vn", "-ac", &channels.to_string(), "-ar", &rate.to_string()])
+        .args(["-vn"])
+        .args(decode_filter.map(|f| ["-af", f]).into_iter().flatten())
+        .args(["-ac", &channels.to_string(), "-ar", &rate.to_string()])
         .args(["-f", "f32le", "pipe:1"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -316,7 +353,7 @@ fn start_audio(input: &Path, from: f64, stop: &Arc<AtomicBool>) -> Result<AudioP
         .spawn()
         .context("couldn't run ffmpeg")?;
     let mut out = child.stdout.take().unwrap();
-    let audio = Arc::new(Audio { queue: Mutex::new(VecDeque::new()), played: AtomicU64::new(0), ended: AtomicBool::new(false), calls: AtomicU64::new(0), asked: AtomicU64::new(0), starved: AtomicU64::new(0), moved_us: AtomicU64::new(0), epoch: Instant::now() });
+    let audio = Arc::new(Audio { queue: Mutex::new(VecDeque::new()), played: AtomicU64::new(0), ended: AtomicBool::new(false), calls: AtomicU64::new(0), asked: AtomicU64::new(0), starved: AtomicU64::new(0), moved_us: AtomicU64::new(0), epoch: Instant::now(), peak: Default::default(), power: Default::default() });
     {
         let audio = audio.clone();
         let stop = stop.clone();
@@ -347,9 +384,9 @@ fn start_audio(input: &Path, from: f64, stop: &Arc<AtomicBool>) -> Result<AudioP
     // constantly: sound at a quarter speed, full of clicks. ~40 ms is safe.
     let frames = std::env::var("MEDIPULATOR_AUDIO_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
     let make = |config: cpal::StreamConfig| match format {
-        SampleFormat::F32 => build::<f32>(&device, config, channels, audio.clone()),
-        SampleFormat::I16 => build::<i16>(&device, config, channels, audio.clone()),
-        SampleFormat::I32 => build::<i32>(&device, config, channels, audio.clone()),
+        SampleFormat::F32 => build::<f32>(&device, config, channels, audio.clone(), live.clone(), rate, from),
+        SampleFormat::I16 => build::<i16>(&device, config, channels, audio.clone(), live.clone(), rate, from),
+        SampleFormat::I32 => build::<i32>(&device, config, channels, audio.clone(), live.clone(), rate, from),
         other => Err(anyhow!("unsupported output sample format {other}")),
     };
     let default = config.clone();
@@ -360,15 +397,29 @@ fn start_audio(input: &Path, from: f64, stop: &Arc<AtomicBool>) -> Result<AudioP
     Ok((audio, stream, rate, child))
 }
 
-fn build<T>(device: &cpal::Device, config: cpal::StreamConfig, channels: usize, audio: Arc<Audio>) -> Result<cpal::Stream>
+fn build<T>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    channels: usize,
+    audio: Arc<Audio>,
+    live: Arc<crate::sound::Live>,
+    rate: u32,
+    from: f64,
+) -> Result<cpal::Stream>
 where
     T: SizedSample + FromSample<f32>,
 {
+    let mut dsp = crate::sound::Dsp::new(channels, rate, from);
+    let mut one = vec![0.0f32; channels];
     Ok(device.build_output_stream(
         config,
         move |data: &mut [T], _: &_| {
+            dsp.refresh(&live);
             let mut q = audio.queue.lock().unwrap();
             let mut frames = 0u64;
+            let mut peak = [0.0f32; 2];
+            let mut sq = [0.0f32; 2];
+            let mut heard = 0u32;
             audio.calls.fetch_add(1, Ordering::Relaxed);
             audio.asked.fetch_add(data.len() as u64, Ordering::Relaxed);
             if q.len() < data.len() {
@@ -386,10 +437,33 @@ where
                     }
                     continue;
                 }
-                for s in frame.iter_mut() {
-                    *s = T::from_sample(q.pop_front().unwrap_or(0.0) * gain);
+                for v in one.iter_mut() {
+                    *v = q.pop_front().unwrap_or(0.0);
+                }
+                // The sound actions, live.
+                dsp.frame(&mut one);
+                for (c, v) in one.iter().enumerate() {
+                    let c = c.min(1);
+                    peak[c] = peak[c].max(v.abs());
+                    sq[c] += v * v;
+                }
+                if channels == 1 {
+                    peak[1] = peak[0];
+                    sq[1] = sq[0];
+                }
+                heard += 1;
+                for (s, v) in frame.iter_mut().zip(&one) {
+                    *s = T::from_sample(v * gain);
                 }
                 frames += 1;
+            }
+            if heard > 0 {
+                for c in 0..2 {
+                    // Peaks only rise until read (fetch_max on the bits of a
+                    // positive float keeps the larger).
+                    audio.peak[c].fetch_max(peak[c].to_bits(), Ordering::Relaxed);
+                    audio.power[c].store((sq[c] / heard as f32).to_bits(), Ordering::Relaxed);
+                }
             }
             if frames > 0 {
                 audio.moved_us.store(audio.epoch.elapsed().as_micros() as u64, Ordering::Relaxed);

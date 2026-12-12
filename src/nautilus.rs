@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{Context as _, Result};
 
 use crate::job::nautilus_scripts_dir;
-use crate::verbs;
+use crate::recipe;
 
 const MARK: &str = "# Written by Medipulator (medipulator install-nautilus); rewritten on reinstall.";
 
@@ -39,8 +39,8 @@ fn write_all(verbose: bool) -> Result<()> {
 
     let quoted = shell_quote(&exe);
     write_script(&dir.join("Open in Medipulator"), &format!("exec {quoted} \"$@\""))?;
-    for verb in verbs::all() {
-        write_script(&dir.join(verb.script_name()), &format!("exec {quoted} run {} \"$@\"", verb.id()))?;
+    for (id, name) in recipe::MENU {
+        write_script(&dir.join(name), &format!("exec {quoted} run {id} \"$@\""))?;
     }
     // Each place too ("Send to AllinGallery" …), without details: the
     // title comes from the file name.

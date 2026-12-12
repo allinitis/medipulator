@@ -1,6 +1,7 @@
 # Medipulator: project status
 
-*Last updated: 11 December 2026, evening*
+
+*Last updated: 13 December 2026, small hours (layout fixes; the meter)*
 
 A gentle front end to ffmpeg, in Rust + GPUI. The soap bubble is copied from Dictate (`src/bubble.rs`) and allowed to drift; it gained a glowing progress liquid (`Params::fill`) and a picture seen through it like a lens (`Params::inside`).
 
@@ -14,7 +15,7 @@ A gentle front end to ffmpeg, in Rust + GPUI. The soap bubble is copied from Dic
 
 ## Two modes
 
-- **Studio** (`medipulator [FILES…]`): a transparent window. Empty, it's only the bubble: click → file picker; drag → moves the window; hover → "drop · or click" and a ×. Given files, the window grows (`Studio::fit_window`) and a dark panel blooms out of the bubble (`reveal`); droplets flow out of it into two columns: **for…** (presets) and **into…** (conversions + the user's "Upload to …" scripts). Click a droplet to choose it (its sample encode starts: size guess, "weighing…"); click it again, press the bubble, Start, or Enter to make it. **Compare quality** (or C): before/after split following the pointer; Z toggles whole frame / 100% middle crop. **Filmstrip** (one video): drag the ends to trim; "whole" resets; outputs get "(cut)". Esc steps back (compare → choice → clear → close). Clearing folds the panel away and shrinks back to the bubble.
+- **Studio** (`medipulator [FILES…]`): a transparent window. Empty, it's only the bubble: click → file picker; drag → moves the window; hover → "drop · or click" and a ×. Given files, the window grows (`Studio::fit_window`) and a dark panel blooms out of the bubble (`reveal`); droplets flow out of it into two columns, **as** and **with** (see "As / with" below; this replaced **for…** / **into…** on 12 Dec). Click a droplet to choose it (its sample encode starts: size guess, "weighing…"); click it again, press the bubble, Start, or Enter to make it. **Compare quality** (or C): before/after split following the pointer; Z toggles whole frame / 100% middle crop. **Filmstrip** (one video): drag the ends to trim; "whole" resets; outputs get "(cut)". Esc steps back (compare → choice → clear → close). Clearing folds the panel away and shrinks back to the bubble.
 - **Little bubble** (`medipulator run VERB FILES…`): fills, notifies, pops, quits. Click → studio; right-drag moves it.
 
 Presets (`verbs.rs`, `Plan`): Smaller (id `shrink`: H.264 CRF 26 ≤1920), WhatsApp (CRF 28 ≤1280, 30 fps), Email (two-pass to 24 MB), Discord (two-pass to 9.5 MB), Instagram (CRF 21 ≤1920, 30 fps), YouTube (CRF 18 ≤3840), Archive (HEVC CRF 24, hvc1). Size plans pick a resolution from the bitrate (~0.08 bits/pixel/frame). Conversions: MP4 (stream copy when it can), MP3, WAV, Web loop (animated WebP), WebP.
@@ -222,6 +223,229 @@ This machine can't build for Windows (no Windows Rust std) or macOS (no SDK; GPU
   - No Windows notifications; unsigned on both systems (Gatekeeper/SmartScreen warnings).
   - macOS's curl may lack FTP, unverified.
   - BtbN ffmpeg is GPL: fine for personal use; think before public distribution.
+
+## As / with: recipes (phase 1 of the rework, built 12 Dec, NOT yet seen live)
+
+The user's brief: the old columns mixed outputs, content changes and side files, and `Studio::selected` was one `Verb`, so WhatsApp + no pauses + captions was impossible. Three phases, stopping after each for the user to look: **1. the recipe model and the new screen (done)**, 2. sound actions (Level voices, Normalise, Clean up, Remove hum, Both ears), 3. picture actions (Stabilise, Turn, Reframe, Speed, Brighten, Fade).
+
+**Model (`recipe.rs`; `verbs.rs` is now only encoding helpers, `Verb` is gone):**
+- `Recipe { output: Option<Output>, actions: BTreeSet<Action>, extras: BTreeSet<Extra>, trim }`.
+  - Output: Good and small (was "Smaller"/`shrink`), WhatsApp, Email, Discord, Instagram, YouTube, Archive, MP4 (as is), Just the sound (MP3/WAV/FLAC, one droplet; WAV is no longer its own item), Web loop, WebP, plus Join when it applies.
+  - Actions so far: No pauses (`tighten`), Captions (`captions`).
+  - Extras: `.srt`, `.txt`, `.mp3` (the edited sound beside the output).
+  - `output` is an Option, a small departure from the brief: None with only extras means "just the side files" (that's how the old `srt` / `transcript` verbs survive). Actions with no output make the file's own kind (MP4 for a video, its own MP3/WAV/FLAC for a recording, else MP3). So m4a/ogg/opus recordings that used to stay themselves under `tighten` now come out MP3.
+- **One graph per job** (`recipe::passes`): trim (input `-ss/-t`) → cut pauses (split/trim/concat) → [picture actions, phase 3] → speed (`setpts`/chained `atempo`; wired but nothing sets it yet) → caption burn → the output's own scale/fps → encode. Sound: trim → cut → [phase 2 chain] → encode. Nothing changed → the old plain `-vf`/stream copy, so the all-on-the-card route still applies. Anything cut or drawn on skips the Card route (CardEncode → x264). A size target's bitrate comes from the *edited* length.
+- **Side files from the edited timeline:** words are found once on the trimmed source, then `recipe::retime` moves them through the cuts (and the speed). A word in a cut goes; later ones move up. `.srt` is named after the main output ("clip (whatsapp, tight).srt"), so players find it.
+- **Conflicts:** `Action::conflict` / `Extra::conflict` give a reason (Captions with Just the sound, anything with Join or WebP, `.mp3` beside an MP3). In the studio the item stays visible, dimmed, with the reason on hover; if it was on, it stays on and the sentence says "(no captions: …)" in amber. The job leaves it out and prints the reason on stderr; never silently.
+- **Analysis cache (`job.rs`):** the pauses and the words are remembered per (file, size, cut) for the session, so a size guess and the real job share them, and the speech model runs once.
+- **Estimates (`job::weigh`):** run the whole recipe, analyses included, on a slice of source that makes ~3 s of *result* around the result's middle (`Timeline::window`). `Sample::source_time` maps sample time back to the original, for Compare. A guess never downloads the speech model: without it, captions are left out of the sample (they cost few bytes). Cheap outputs (size targets, sound, MP4 copy) are worked out at once from the edited length, once the pauses are known.
+- **Names:** "clip (cut) (whatsapp, tight, captioned).mp4".
+- **CLI:** `medipulator do` / `run` / `preview` / `stoptest` take recipes (`whatsapp+tighten+captions+srt`); every old verb id still works (`shrink` = good). `do` prints the recipe it understood. `preview RECIPE FILE OUTDIR` now prints the weighed estimate.
+- **Nautilus:** `recipe::MENU` keeps the old scripts' ids; "Smaller video" became "Good and small video", and "Sound as FLAC" is new.
+- `job::Action` is now `job::Job` (`Make(Recipe)`, `Send`, `Join`); `Sending.first` is a `Recipe`.
+- **Tests** (`cargo test`, the project's first): `captions_follow_the_cuts_and_the_speed` (retiming through cuts and 2× speed, and back), the window, the graph's order (cut < subtitles < scale; Email's first pass has no sound), names, and the old ids.
+
+**Checked on the 30 s talk clip (`target/trial/speech/talk.mp4`, copies in the scratchpad):**
+
+| Recipe | Result | Estimate |
+|---|---|---|
+| whatsapp+tighten+captions+srt | 1280×720, 30 → 26.35 s, captions in sync (cue 4 at 9.76 s in the result vs 11.92 s in the source), retimed .srt beside it; 8.7 s | 4 MB (real 3.8 MB) |
+| email+tighten | 22.7 MB, two passes through the cut graph | 23 MB |
+| whatsapp | card route as before, 4.0 MB | 4 MB |
+| wav+tighten+side-mp3 | 26.3 s WAV + MP3 beside it | |
+| loop+tighten, tighten (MP3 recording, 168 → 154 s), srt+txt (no output), mp4 (stream copy) | all fine | |
+| flac+captions | FLAC made; "Captions left out (just the sound has nowhere to show words)" | |
+
+**Screen (`studio.rs`):**
+- **Columns:** straight, fixed slots: 36 px droplets on a 44 px step, 212 px wide; left column centred at bubble − 294 px, right at + 294 px, headings at bubble top − 46 px (`column_geometry`). Nothing depends on how many items a file gets, except which items show.
+  - Each column shows at most 6 (7 if that's all there is): what's on, then the recently used (`~/.config/medipulator/recent.json`, saved on Start), then the usual favourites (Join, Good, WhatsApp, Just the sound, MP4, Email, YouTube, …). They always appear in slot order. The rest are behind a "more" droplet that opens in place ("less" closes it).
+- **Droplets** are one line: the label on the left; on the right, the size guess in tabular figures (outputs) or a little switch (actions). "Just the sound" has its format chip: click it, or scroll on the droplet, to step MP3 → WAV → FLAC.
+  - Each droplet has its own uneven corners and a slow ±2 px drift, seeded from its id (`Studio::seed`).
+  - The hint is no longer inside the droplet: it shows under the sentence on hover. Resting on an output for 0.35 s weighs it ("weighing…", and the bubble breathes).
+- Under **as**: a quieter **also** row of chips (.srt .txt .mp3). Under **with**: **send to** chips for the places, + to add one (right-click a place for its settings). The places left the left column.
+- Headings at 50% white, the same height on both sides.
+- **The sentence** under the bubble replaces "saves as" as the summary: "As WhatsApp, with pauses cut, captioned → ≈ 3.8 MB · + .srt". Each phrase strikes through on hover; click it to take it out. "· 2 of 3 files" when not all fit. Then the hover hint (amber for a conflict), Start / Compare quality, and the editable name, smaller.
+- **Bubble:** its radius follows √(estimate / input), clamped 0.72–1.3, eased, for the hovered output or else the chosen one. With files in it, the decorative inner bubbles become one bubble per active action (`bubble::mark`, `Params::marks`), each carrying its glyph (⇥, CC). Each extra buds off the lower-left rim as a little satellite bubble with its label.
+- **Compare quality** compares the whole recipe (the sample is cut and captioned like the result). It's offered for video outputs that change the picture (presets, or MP4 with an action), not for the web loop.
+- Keys: Esc steps back compare → recipe → files → close; Enter starts; C compares.
+- `strip_top` moved down 20 px (`min(h − 180, bubble + R + 190)`) to make room for the sentence block.
+- Also fixed: the send/place card occluded without taking drops (the rule below).
+
+**What to look at (phase 1):**
+1. Open a video. Do the **as** and **with** columns sit straight and level, with the headings at the same height and readable? Is the wobble and drift pleasant or fidgety?
+2. Hover the outputs: after a moment each gets a size, and the bubble grows or shrinks with it. Too much? Too little?
+3. Choose WhatsApp, then turn on No pauses and Captions. The sentence should read "As WhatsApp, with pauses cut, captioned → ≈ …". Two little bubbles with ⇥ and CC appear inside the big one. Click a phrase to take it out.
+4. Click .srt under "also": a satellite buds off the rim. Is lower-left the right place?
+5. Choose Just the sound with Captions on: Captions dims, and the sentence says why in amber. Click its format chip or scroll on it to change MP3/WAV/FLAC.
+6. Compare quality with No pauses on: before and after should show the same moment.
+7. A recording: only Just the sound (and Join with two) on the left, and No pauses on the right. Is that balanced enough, or too bare?
+8. Start the WhatsApp + No pauses + Captions + .srt recipe and check the result plays in sync.
+9. Window sizes: at the default size, the "also" row sits just above the filmstrip. On a smaller screen the columns may now reach the filmstrip: tell me if they collide.
+
+**Not done / to decide:** README still describes "For… / Into…" (wait until the screen is settled, then new screenshots). The "more" droplet opens downwards and could cover the filmstrip if a column ever has many items (phase 2/3 will add ~11 actions). The bubble's grow/shrink doesn't apply in the compare/card view.
+
+## Layout fixes and the meter (13 Dec, small hours, NOT yet seen live)
+
+From the user's screenshot (a video plus a recording, with "more" open on "as"): the columns ran into the sentence, the filmstrip and the job list; the sentence overlapped both columns; the name line sat on the filmstrip; commas floated (" , "); labels were cut off ("Good and sma…").
+
+- **Columns page instead of growing.** `column_room` counts the rows that fit between the headings and the filmstrip (keeping one for "also" / "send to" and one for "more"), at most 6. "more" now shows the *other* items in their place, and "back" returns. A column never grows past its room.
+- **The sentence block** (sentence, hint, Start / Compare, name line) is as wide as the gap between the columns (336 px). It's anchored by its bottom to 14 px above the filmstrip, growing upwards, so it can't land on the strip. The name line is at most 300 px.
+- **Commas** sit against the word before. "with" is gone: "Good and small, captioned, voices levelled, hum removed, normalised, cleaned up → ≈ 280 MB".
+- **Droplets** are 228 px wide (were 212), so a label and its figures fit.
+
+**The meter** (the user asked for a good VU meter, peaks on the waveform, and the bubble as a meter with red at its edges when it peaks):
+- **What's measured:** the player measures what's *heard*, after the sound actions, in the output callback. It keeps each channel's highest peak since last read and the last moment's mean square (`Player::meter`). Checked against ffmpeg on the one-sided file: L −0.6 dB / R −51.1 dB, exactly what `astats` says (`playtest` now prints it).
+- **Too loud** means over −1.5 dB, Normalise's ceiling (`OVER`).
+- **In the theatre, a stereo meter** beside the timeline's right end: −48 to 0 dB, teal, then amber from −9, red from −1.5. The level falls back at ~24 dB/s, the peak line holds for 1.5 s, ticks sit at −24/−12/−6, there's a red ceiling line, and a lamp on top lights on an over.
+- **The bubble:** while playing, its liveliness follows the level, and the corner bubble grows from 15 px up to 24 px with it. On an over, four red arcs flash round its rim and fade in 0.7 s.
+- **On the waveform,** along its top edge: dim red ticks where the recording itself clips (its analysis now keeps the peak of either channel, not of their mix; a bin ≥ 0.985), and bright red marks where what was heard went over while playing. Those are cleared when the sound actions change, so they always show the current settings.
+
+**What to look at:**
+1. The same two files as the screenshot: "more" on "as" swaps the list in place; nothing reaches the sentence, the strip or the job list. The sentence reads cleanly between the columns.
+2. Play something loud in the theatre: the meter moves, the bubble pulses, red arcs flash on overs, and red marks appear along the top of the waveform where it went over. Turn on Normalise: the overs should stop.
+3. A file that clips in itself shows dim red ticks along the top before you play it.
+
+## Phase 2b: Level voices, and the sound panel over videos (built 12 Dec, late night, NOT yet seen live)
+
+- **Level voices** (`level.rs`; id `level`, glyph ⇅), the brief's headline sound action:
+  - **Who speaks when:** NVIDIA's Sortformer diarization, through `parakeet-rs`'s `sortformer` feature (now on in Cargo.toml). The model is the one Dictate uses: found in Medipulator's models folder or in Dictate's, otherwise downloaded on the first make (~400 MB, from `altunenes/parakeet-rs` on Hugging Face) as a share of the progress bar.
+  - **Each speaker's loudness** is measured over the moments only they speak, gated like R128. Speakers heard for less than 1.5 s aren't counted.
+  - **The gain curve:** every 10 ms, each speaker is brought up to the loudest, capped at +24 dB. Where voices overlap it takes the lower gain; pauses take the lower gain of the turns either side, so the room isn't pumped up. 80 ms ramps.
+  - **In ffmpeg:** `asetnsamples` (10 ms frames) → `asendcmd` with a script of gain changes, mapped through the cut (`Plan::commands(timeline)`) → `volume@level` → `alimiter` (0.89, `level=false`).
+  - **Without the model, or with one voice:** `speechnorm`, or `dynaudnorm` if speechnorm is missing.
+  - **Brings along:** Normalise always, and Clean up when the lift is above 12 dB. The sentence and the pills say so ("normalised", "cleaned up", "with Level"); the job prints the voices and their levels.
+  - **Chain order now:** Clean up → Both ears → Level voices → Remove hum → EQ → Normalise.
+  - **Live:** with the model present, the plan is worked out in the background when Level voices is on (`want_level_plan`). Its curve then plays in the output callback (`sound::LevelCurve`, positioned by the samples played), and Normalise's live lift is taken from the plan's target. The pill says "2 voices · up to +20 dB", "listening…", "one voice: evened out", or "fetches 400 MB when made".
+  - Samples (size guesses) leave Level voices out: it costs a whole listen and hardly changes the size.
+- **The test** from the brief, a hidden command: `medipulator leveltest VOICE_A VOICE_B DIR`. It builds an interview (six turns each, the second voice 20 dB down, pink room noise), levels it as a real job, and measures.
+
+  | | Voice A | Voice B | Apart | True peak |
+  |---|---|---|---|---|
+  | Before | −18.0 LUFS | −38.1 LUFS | 20.1 LU | |
+  | After | −15.8 LUFS | −16.0 LUFS | **0.2 LU** | **−1.5 dBTP** |
+
+  PASS (the brief asks for 2 LU and −1 dBTP). It took 9 s, found 2 voices, and Clean up came along. Run with `~/Music/aamark-seals.wav` and the talk clip. Also checked: `mp3+level+tighten` on it keeps the levels through the cut (per-second RMS −14 to −20 dB, no 20 dB alternation).
+- **Filters checked once** (`hw::has_filter`, warmed at launch). An action whose filters this ffmpeg lacks isn't offered (`Action::available`).
+- **The sound panel over videos:** in the theatre, a "♪ Sound  S" pill sits above the timeline's right end. Press it or S: a dark glass panel opens above the timeline with the same pills and EQ (`desk_geometry`). × or Esc closes it; Esc again leaves the theatre.
+
+**What to look at (2b):**
+1. Open `interview.wav` from the scratchpad (`p2/`), or a real interview. Theatre → turn on Level voices: "listening…", then "2 voices · up to +20 dB". Play: the quiet voice should come up to the loud one, smoothly at the turns. The Normalise and Clean up pills light "with Level".
+2. Main screen: the sentence says "…voices levelled, normalised, cleaned up".
+3. A video in the theatre: "♪ Sound" (or S) opens the panel over the picture. Drag the EQ while it plays.
+4. Make one, and listen for pumping in the pauses or a clipped first syllable at a turn.
+
+## Phase 2a: sound actions and the EQ (built 12 Dec, night, NOT yet seen live)
+
+The user asked for Normalise "and other effects" in the theatre, plus an EQ whose points can be dragged while it plays. That's the brief's phase 2 minus Level voices, so it's split: **2a (this)** is Normalise, Clean up, Remove hum, Both ears and the EQ; **2b (next)** is Level voices (speaker separation from Dictate's Sortformer, per-speaker gain, its synthetic-interview test).
+
+- **`sound.rs`** (new):
+  - The filters are the textbook "cookbook" biquads, the same maths as ffmpeg's `equalizer`, `lowshelf`, `highshelf`, `highpass` and `bandreject`. The export uses those ffmpeg filters with the same frequency, Q and gain.
+  - **Proof:** `medipulator fxcheck` runs noise through a shaped EQ plus hum removal both ways. The difference is **70.8 dB below the sound**: what's heard while playing is what gets made.
+  - `Live`/`Dsp` run in the player's output callback: Both ears → hum → EQ → Normalise's gain (with a ~20 ms glide) → a soft limiter. A changed setting is picked up within one callback (~20 ms) and never waited for. A dragged band keeps its filter memory, so it changes without clicks.
+- **The actions** (`recipe::Action`; ids `normalise`/`normalize`, `clean`, `dehum`, `both-ears`, `eq`). Export chain, after the cut: Clean up → Both ears → Remove hum → EQ → Normalise.
+  - **Normalise:** two-pass `loudnorm`. The first pass measures the *edited* sound; it's its own share of the progress bar. Targets: −14 LUFS for YouTube/Instagram, −23 for Archive, −16 otherwise; true peak −1.5. Samples use one pass. Live, it's a gain from the envelope's estimate (gated like R128, but not K-weighted) plus the soft limiter.
+  - **Clean up:** `afftdn=nr=12:nf=-50:tn=1`, or `arnndn` if `~/.local/share/medipulator/rnnoise.rnnn` exists. Live it's in the *decoder*, so switching it on or off restarts the sound from where it is (a tiny gap).
+  - **Remove hum:** high-pass at 80 Hz plus notches at the 2nd to 4th overtones. 50 or 60 Hz is found from the sound (Goertzel on 0.2 s blocks while the envelope is read); the "50 Hz" chip on the pill switches it.
+  - **Both ears:** offered only when one side is 10 dB quieter or silent (found while reading the envelope, which now reads stereo); `pan` copies the good side.
+  - **EQ:** five bands (low shelf 90 Hz, peaks 300 / 1.2 k / 4 kHz, high shelf 10 kHz), ±15 dB. It's in the "with" column only once the curve isn't flat. Its settings travel in `Recipe.sound` (`SoundSettings`: eq, mains, ear), not on the command line.
+  - **Conflicts:** a web loop has no sound. A plain MP4 with its sound changed still copies the picture and re-makes the sound.
+- **The theatre, for a recording:**
+  - The waveform is a bit smaller (`audio_wave_rect`). Under it is a row of pills (Normalise −16 LUFS, Clean up, Remove hum 50 Hz, Both ears if offered, EQ).
+  - Under that is the EQ (`sound_desk`, `eq_rect`): faint grid lines at 100 Hz, 1 kHz and 10 kHz and at 0 dB. Each band's hump is filled in its own neon colour, and the whole curve is a glowing line drawn with GPUI paths.
+  - The points: drag one (that turns the EQ on); it snaps to flat near the 0 dB line. Scroll on a point for a wider or narrower band, double-click to flatten it, hover for its frequency and gain. Everything is heard live while playing.
+  - Videos don't get the desk yet: their theatre is all picture. Their sound actions are in the "with" column.
+- **Checked end to end** (copies in the scratchpad):
+
+  | Test | Result |
+  |---|---|
+  | talk mp3 + normalise + dehum | −17.6 → **−16.5 LUFS**, true peak −1.2 dBFS (MP3 adds a few tenths over −1.5) |
+  | talk mp4 + normalise + clean | picture copied (h264), sound re-made, **−16.2 LUFS** |
+  | one-sided wav + both ears | R from −68.8 to **−18.4 dB** = L |
+  | speech + 60 Hz hum + dehum | 60 Hz found by itself; hum tones at 120 / 180 / 240 Hz down **44 / 30 / 30 dB** |
+
+  Tests: 14 pass, including chain order, the live filter's gain, and reading loudnorm's numbers.
+
+**What to look at (2a):**
+1. Open a recording and press Space: the pills under the waveform and the EQ below them.
+2. Play, and drag an EQ point up and down: it should change the sound at once, smoothly. Try scrolling on a point (width) and double-clicking (flat).
+3. While playing, switch Normalise on and off (the level jumps to the target), and Remove hum. Clean up gives a small gap as it restarts.
+4. A recording that's only in one ear should offer "Both ears".
+5. Back on the main screen: shaped EQ and the chosen sound actions are in "with", with their marks in the bubble and their words in the sentence.
+6. Make one and check the result sounds like what you heard.
+
+**Not done:** A live spectrum behind the EQ curve (would look good; the analyser could come from the player's samples). Normalise's live gain doesn't account for what the EQ adds.
+
+## Fixes after the springs (12 Dec, night, NOT yet seen live)
+
+- **File chips couldn't be clicked.** The invisible strip for dragging the window by its top edge was drawn *over* them, so pressing a chip started a window move. The strip is now underneath everything. The chips sit just above the heading (`header_top`); with several files the heading keeps 64 px clear above it.
+- **The waveform: two looks.** A first try (three stacked low/mid/high layers) was truthful but lost the beauty, so it's gone. Now:
+  - **The small strip:** the earlier silk again, unchanged (the user likes it there).
+  - **Big (the theatre, 110 px tall or more):** "take 3", ported from the user's prototype `~/Downloads/wave_proto3.py` (Claude online), and made a little brighter (×1.35), since it read a bit dull.
+    - Five ribbons of 30 fine dotted threads twist through the envelope. Their edges have a bloom of their own, plus a tight and a wide bloom and a coloured haze, tone-mapped so crossings burn toward white.
+    - Kept true: how far the ribbons spread is the loudness (smoothed at screen scale, never more than 2 px above it); silence pulls everything onto one thin line; the colour (orange → pink → magenta → violet → blue → cyan along the recording) leans 30% on how bright the sound is.
+    - It costs ~35 ms at 1150×500 (~130 ms at twice that), too much for every frame. So it's drawn once and kept (`paint::neon_wave`). It's redrawn when the size has held for 150 ms (until then the old picture is stretched), while the sound is still being read, or when it fades. The cut's veils and the playhead (a beam with a soft flare) are laid over it as quads. So the ribbons stand still; they don't drift or move with playback.
+- **The low / mid / high key is gone** (the colours no longer mean bands).
+
+**What to look at:**
+1. With two or more files, click the chips at the top; drag the window by the empty top edge.
+2. The theatre waveform (Space with a sound file): glowing ribbons, true to the loudness. Bright enough now?
+3. The cut: veiled outside it, at once while dragging the handles. The playhead's beam and flare while playing.
+4. Opening the theatre: the strip stretches, then the ribbons appear about 150 ms after it settles. Is that switch visible?
+5. The small strip: should be exactly as before.
+
+## Springs instead of easing (built 12 Dec, late evening, NOT yet seen live)
+
+The user's brief: `paint::ease` has no velocity (every motion starts at full speed, never overshoots, and turns round instantly), and the droplets' smoothstep stagger looked wrong when the panel folded back mid-bloom.
+
+- **`spring.rs`** (~150 lines with tests, no crate).
+  - `Spring { value, velocity, target }` and `Spring2`, tuned by `Feel { response, damping }`: ω = 2π / response, damping 1 = critical.
+  - Semi-implicit Euler on fixed 1/240 s substeps, so a 100 ms frame stays stable.
+  - `set_target` keeps value and velocity; `snap` jumps. `settled()` means within 0.002 (0..1 values), 0.1 px or 1 ms, with velocity under 20× that; on settling the value is set to exactly the target.
+  - Presets: `GENTLE` (0.45 s, 1.0), `FOLD` (0.32 s, 1.0, for folding away), `SNAPPY` (0.25 s, 0.85), `WOBBLY` (0.5 s, 0.6).
+  - Tests: converges exactly; no overshoot at damping 1, and WOBBLY overshoots a little (between 2% and 25%); retargeting mid-flight keeps value and velocity; stable at dt = 0.1; settles within 1.5× response. For the last one the 0..1 threshold had to be 0.002, not 0.001 (GENTLE took 0.70 s against the 0.675 s bound).
+- **In the studio:**
+  - `reveal`: opens GENTLE, folds FOLD. The panel's shape now follows the spring directly; the `ease_out(reveal)` on top of it is gone.
+  - `theatre_k`: SNAPPY, so the corner bubble overshoots its spot a hair. Opacities are clamped.
+  - `swell` (files dragged over): WOBBLY.
+  - The bubble's size (`bubble_scale`, replacing `size_k`; it also does compare's 0.4 shrink, which used to jump) and its lift above a card or the comparison (`bubble_lift`, which also used to jump): GENTLE.
+- **Droplets** (`DropAnim`, `Studio::motion`): each has its own position (Spring2), opacity and scale.
+  - The stagger is in *when* its target changes: 35 ms apart, in order going out and the reverse coming back. Folding mid-bloom reverses each droplet from wherever it is.
+  - Hover grows a droplet to 1.045, chosen to 1.02, on WOBBLY. The text just rides along.
+  - A droplet that appears with the panel already open (another file, "more", back from the theatre or compare) grows in where it stands instead of flying out of the bubble. One that's no longer drawn is forgotten.
+- **Direct manipulation is still exact:**
+  - **Timeline:** the trim handles and playhead follow the pointer 1:1 and snap while dragged or playing. On release, the *drawn* handle (`drawn`, `release_drag`) keeps the pointer's speed (smoothed; zero if the pointer had stopped for 60 ms) and settles back where it was let go. The cut itself is exactly where the user released; only the drawing carries on.
+  - **Compare split and dragging the bubble:** nothing to hand over. The compare split follows the pointer without a press, so there's no release. Dragging the bubble is the compositor moving the window; Medipulator never sees a release velocity.
+- **Left on `paint::ease`:** `activity`, `flow`, `fill`, `waiting_k`, the thumbnail fade, the hue and the satellites (`sat_k`).
+- **Frames** (`schedule_frame`):
+  - Every frame while something moves: an unsettled spring, a droplet, playback, a job, a sample weighing, a drag, a drop being dragged over.
+  - Otherwise a timer at ~30 fps for the idle drift and slow things: the theatre's sharp frame after a rest, a caret, the waveform filling in, ambient eases, an output about to be weighed. The timer adapts its wait so it really is 33 ms frame to frame; a fixed 33 ms gave 17 fps.
+  - With reduced motion and nothing happening: no frames at all.
+  - Hidden: `MEDIPULATOR_FPS=1` prints frames per second and why.
+- **CPU at rest, panel open, the talk clip, release build:**
+  - before: 77–84% of one core (a frame every display refresh: the bubble is shaded on the CPU each frame);
+  - after: 59% at 30 fps;
+  - with reduced motion: 0.7%. It goes to 0 fps about 5 s after loading, once the thumbnail and hue have faded in.
+- **Reduced motion:** GNOME's `org.gnome.desktop.interface enable-animations`, read at launch and followed with `gsettings monitor` (`spring::watch_motion_setting`); `MEDIPULATOR_MOTION=reduced` forces it.
+  - Every spring then uses 0.08 s with no overshoot.
+  - The idle drift stops: the bubble's flow and the droplets' drift use `Studio::clock`, which stands still unless something's happening.
+  - Linux only; elsewhere only the variable.
+
+**What to look at (springs):**
+1. Drop a file on the bubble: the panel opens, the droplets go out one after another and settle without a hard stop. Clear (Backspace) halfway through the opening: each droplet should turn back smoothly from where it is.
+2. Hover droplets: a small, soft grow with a hint of overshoot. Too bouncy, or not enough?
+3. Hover outputs: the bubble's size change is now springy. Compare (C) and back: the bubble shrinks and floats up, then returns (both used to jump).
+4. Space for the theatre: the bubble flies to the corner with a whisper of overshoot.
+5. Fling a trim handle and let go while moving: it carries on a hair and settles back where you let go. The cut is where you let go.
+6. Leave it at rest: it should feel the same as before, but cost less (59% vs ~80%).
+7. Turn off Settings → Accessibility → "Animations" (or run with `MEDIPULATOR_MOTION=reduced`): quick and plain, and the idle drift stops.
+
+**Worth tuning later (not changed in this pass):**
+- The bubble's CPU shading is still the cost at rest: 59% at 30 fps. It could draw the idle drift at 20 fps, or reuse frames.
+- `fill` (the progress liquid) eases at 4/s up and 1.2/s down, and could use a spring for a slosh.
+- The satellites budding off could use WOBBLY.
+- I/O keys and "whole" now make the drawn handles glide (GENTLE) instead of jumping. That fell out of the drawn springs and isn't separately tuned.
+- The 35 ms stagger could be 25 ms with many droplets.
+- The mini bubble (`mini.rs`) still asks for every frame.
 
 ## Future (user, 11 Dec)
 

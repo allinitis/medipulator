@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::Context;
 
-use crate::job::{self, Action, Update};
+use crate::job::{self, Job, Update};
 
 #[derive(Clone, Debug)]
 pub enum State {
@@ -19,7 +19,7 @@ pub enum State {
 
 pub struct Task {
     pub input: PathBuf,
-    pub action: Action,
+    pub action: Job,
     pub state: State,
     /// The result's name, if the user gave one.
     pub name: Option<String>,
@@ -51,11 +51,11 @@ pub struct Batch {
 }
 
 impl Batch {
-    pub fn add(&mut self, input: PathBuf, action: Action, cx: &mut Context<Self>) {
+    pub fn add(&mut self, input: PathBuf, action: Job, cx: &mut Context<Self>) {
         self.add_named(input, action, None, cx);
     }
 
-    pub fn add_named(&mut self, input: PathBuf, action: Action, name: Option<String>, cx: &mut Context<Self>) {
+    pub fn add_named(&mut self, input: PathBuf, action: Job, name: Option<String>, cx: &mut Context<Self>) {
         if self.idle() {
             self.run_start = self.tasks.len();
         }
@@ -110,8 +110,8 @@ impl Batch {
         let Some(i) = self.tasks.iter().position(|t| matches!(t.state, State::Waiting)) else { return };
         let task = &mut self.tasks[i];
         task.state = State::Running(match &task.action {
-            Action::Verb(..) | Action::Join(_) => Some(0.0),
-            Action::Send(s) => s.first.map(|_| 0.0),
+            Job::Make(_) | Job::Join(_) => Some(0.0),
+            Job::Send(s) => s.first.as_ref().map(|_| 0.0),
         });
         let (rx, stop) = job::spawn_named(task.input.clone(), task.action.clone(), task.name.clone());
         task.stop = Some(stop);

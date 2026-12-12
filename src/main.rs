@@ -3,11 +3,12 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //!
 //!     medipulator [FILES…]              the studio window
-//!     medipulator run VERB FILES…       just the little progress bubble
+//!     medipulator run RECIPE FILES…     just the little progress bubble
 //!     medipulator run send:NAME FILES…  hand files to an upload script
 //!     medipulator install               add it to the app grid and Nautilus's menu
 //!
-//! VERB is one of: shrink, whatsapp, email, discord, instagram, youtube, archive,\n              mp4, mp3, wav, loop, webp.
+//! A RECIPE is an output, actions and side files joined with +, such as
+//! whatsapp+tighten+captions+srt (see USAGE).
 
 mod batch;
 mod bubble;
@@ -24,7 +25,11 @@ mod nautilus;
 mod platform;
 mod paint;
 mod player;
+mod level;
+mod recipe;
+mod sound;
 mod speech;
+mod spring;
 mod studio;
 mod verbs;
 mod wave;
@@ -36,15 +41,21 @@ use gpui::{
     WindowOptions, px, size,
 };
 
-use job::Action;
+use job::Job;
 
 const USAGE: &str = "\
 medipulator [FILES…]              the studio window
-medipulator run VERB FILES…       just the little progress bubble
+medipulator run RECIPE FILES…     just the little progress bubble
 medipulator run send:NAME FILES…  hand files to an upload script
 medipulator install               add it to the app grid and Nautilus's menu
 
-VERB is one of: shrink, whatsapp, email, discord, instagram, youtube, archive,\n              mp4, mp3, wav, loop, webp.
+RECIPE is parts joined with +, such as whatsapp+tighten+captions+srt:
+  one output:  good, whatsapp, email, discord, instagram, youtube, archive,
+               mp4, mp3, wav, flac, loop, webp   (shrink = good)
+  actions:     tighten (no pauses), captions, level (voices), normalise, clean, dehum,
+               both-ears, eq (the curve is set in the studio)
+  side files:  srt, txt (or transcript), side-mp3
+Actions alone make the file's own kind (a video stays an MP4).
 ";
 
 fn main() {
@@ -52,6 +63,7 @@ fn main() {
     if !matches!(args.first().map(String::as_str), Some("install" | "install-nautilus")) {
         desktop::refresh();
         hw::warm_up();
+        spring::watch_motion_setting();
     }
     match args.first().map(String::as_str) {
         Some("install" | "install-nautilus") => {
@@ -63,7 +75,10 @@ fn main() {
         Some("-h" | "--help") => print!("{USAGE}"),
         // For trying things without a window: runs a verb, printing progress.
         Some("do") => {
-            let action = args.get(1).and_then(|a| parse_action(a)).expect("do what?");
+            let action = args.get(1).and_then(|a| parse_job(a)).expect("do what? (see --help)");
+            if let Job::Make(r) = &action {
+                eprintln!("recipe: {}", r.id());
+            }
             for path in &args[2..] {
                 let rx = job::spawn(PathBuf::from(path), action.clone());
                 while let Ok(update) = rx.recv_blocking() {
@@ -88,7 +103,7 @@ fn main() {
                     None => (PathBuf::from(a), verbs::Trim::default()),
                 })
                 .collect::<Vec<_>>();
-            let rx = job::spawn(parts[0].0.clone(), job::Action::Join(parts));
+            let rx = job::spawn(parts[0].0.clone(), job::Job::Join(parts));
             while let Ok(update) = rx.recv_blocking() {
                 match update {
                     job::Update::Progress(p) => eprint!("\rjoin: {:>3.0}%", p.unwrap_or(0.0) * 100.0),
@@ -98,17 +113,26 @@ fn main() {
                 }
             }
         }
-        // For trying previews: medipulator preview VERB FILE OUTDIR
+        // For trying previews: medipulator preview RECIPE FILE OUTDIR
+        // Level voices on a made-up interview: medipulator leveltest A B DIR
+        Some("leveltest") => level::self_test(&args[1], &args[2], &args[3]).expect("leveltest"),
+        // The live sound filters against ffmpeg's: medipulator fxcheck
+        Some("fxcheck") => sound::check().expect("fxcheck"),
         Some("preview") => {
-            let verb = verbs::Verb::parse(&args[1]).expect("verb");
+            let recipe = recipe::Recipe::parse(&args[1]).expect("recipe");
             let m = media::probe(std::path::Path::new(&args[2])).expect("probe");
-            let trim = verbs::Trim::default();
-            let s = job::sample(&m, verb, &trim, None).expect("sample");
-            println!("sample {} bytes, estimate {}", s.bytes, media::human_size(s.estimate(&m, &trim)));
+            let started = std::time::Instant::now();
+            let w = job::weigh(&m, &recipe).expect("weigh");
+            println!("estimate {} (weighed in {:.1}s)", media::human_size(w.bytes), started.elapsed().as_secs_f64());
+            let Some(s) = w.sample else { return };
+            if s.path.extension().is_some_and(|e| e == "webp") {
+                return;
+            }
+            println!("sample {} bytes, {:.2}s, from {:.2}s of the original", s.bytes, s.secs, s.at);
             let made = media::probe(&s.path).expect("probe sample");
             for (name, view) in [("whole", frames::View::Whole), ("actual", frames::View::Actual)] {
                 let mid = s.secs / 2.0;
-                let (b, a) = frames::compare_pair(&m.path, s.at + mid, &s.path, mid, (m.width, m.height), (made.width, made.height), view, 880, 480).expect("pair");
+                let (b, a) = frames::compare_pair(&m.path, s.source_time(mid), &s.path, mid, (m.width, m.height), (made.width, made.height), view, 880, 480).expect("pair");
                 for (tag, p) in [("before", b), ("after", a)] {
                     image::RgbImage::from_raw(p.w as u32, p.h as u32, p.rgb).unwrap().save(format!("{}/{name}-{tag}.png", args[3])).unwrap();
                 }
@@ -116,9 +140,9 @@ fn main() {
         }
         // For trying playback: medipulator playtest FILE SECONDS (no sound)
         Some("audio-info") => player::audio_info(),
-        // For trying stopping: medipulator stoptest VERB FILE SECS
+        // For trying stopping: medipulator stoptest RECIPE FILE SECS
         Some("stoptest") => {
-            let action = parse_action(&args[1]).expect("verb");
+            let action = parse_job(&args[1]).expect("recipe");
             let (rx, stop) = job::spawn_named(PathBuf::from(&args[2]), action, Some("stoptest result".into()));
             let after: f64 = args[3].parse().unwrap();
             let started = std::time::Instant::now();
@@ -152,15 +176,23 @@ fn main() {
             // As in the studio: the proxy decodes in the background meanwhile.
             let busy = player::Proxy::start(m.path.clone(), m.width, m.height, m.duration, m.rotated);
             let started = std::time::Instant::now();
-            let mut p = player::Player::start(&m, 0.0, w, h).expect("player");
+            let mut p = player::Player::start(&m, 0.0, w, h, Default::default(), None).expect("player");
             let (mut shown, mut first) = (0, None);
+            let mut loudest = [0.0f32; 2];
             while started.elapsed().as_secs_f64() < secs {
                 if p.picture().is_some() {
                     shown += 1;
                     first.get_or_insert(started.elapsed().as_secs_f64());
                 }
+                if let Some(m) = p.meter() {
+                    for c in 0..2 {
+                        loudest[c] = loudest[c].max(m[c].0);
+                    }
+                }
                 std::thread::sleep(std::time::Duration::from_millis(4));
             }
+            let db = |x: f32| 20.0 * x.max(1e-9).log10();
+            println!("meter: loudest peak L {:.1} dB, R {:.1} dB", db(loudest[0]), db(loudest[1]));
             println!(
                 "{w}x{h}: first picture after {:.2}s, {shown} pictures in {secs}s, clock at {:.2}s",
                 first.unwrap_or(-1.0),
@@ -191,7 +223,7 @@ fn main() {
             bubble::write_png(&args[1], 0.3, arg(3, 0.62), 2.0, 0.1, 0.25, arg(2, 0.5)).expect("png");
         }
         Some("run") => {
-            let Some(action) = args.get(1).and_then(|a| parse_action(a)) else {
+            let Some(action) = args.get(1).and_then(|a| parse_job(a)) else {
                 eprintln!("medipulator: run what? (see --help)");
                 std::process::exit(2);
             };
@@ -212,17 +244,17 @@ fn main() {
     }
 }
 
-fn parse_action(s: &str) -> Option<Action> {
+fn parse_job(s: &str) -> Option<Job> {
     if let Some(name) = s.strip_prefix("send:") {
         let name = name.to_lowercase();
         let places = dest::load();
         let exact = places.iter().position(|d| d.name.to_lowercase() == name);
         let found = exact.or_else(|| places.iter().position(|d| d.name.to_lowercase().contains(&name)));
         return found.map(|i| places[i].clone()).map(|dest| {
-            Action::Send(job::Sending { dest, details: Default::default(), first: None })
+            Job::Send(job::Sending { dest, details: Default::default(), first: None })
         });
     }
-    verbs::Verb::parse(s).map(|v| Action::Verb(v, verbs::Trim::default()))
+    recipe::Recipe::parse(s).map(Job::Make)
 }
 
 fn quit_when_last_window_closes(cx: &mut App) {
@@ -253,7 +285,7 @@ pub fn open_studio(paths: Vec<PathBuf>, cx: &mut App) {
     .expect("couldn't open the studio window");
 }
 
-fn open_mini(paths: Vec<PathBuf>, action: Action, cx: &mut App) {
+fn open_mini(paths: Vec<PathBuf>, action: Job, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(mini::SIZE.0), px(mini::SIZE.1)), cx);
     cx.open_window(
         WindowOptions {

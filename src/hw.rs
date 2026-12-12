@@ -80,9 +80,22 @@ pub fn routes(m: &Media) -> Vec<Route> {
     }
 }
 
-/// Starts the check early, so the first encode doesn't wait on it.
+/// Starts the checks early, so the first encode doesn't wait on them.
 pub fn warm_up() {
     std::thread::spawn(nvenc);
+    std::thread::spawn(|| has_filter("volume"));
+}
+
+/// Whether this ffmpeg has the filter `name` (asked once).
+pub fn has_filter(name: &str) -> bool {
+    static FILTERS: OnceLock<Vec<String>> = OnceLock::new();
+    let list = FILTERS.get_or_init(|| {
+        let out = crate::platform::tool("ffmpeg").args(["-hide_banner", "-filters"]).stdin(Stdio::null()).output();
+        let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        text.lines().filter_map(|l| l.split_whitespace().nth(1)).map(str::to_owned).collect()
+    });
+    // Not knowing (no list at all): assume it's there; ffmpeg will say.
+    list.is_empty() || list.iter().any(|f| f == name)
 }
 
 /// An ffmpeg command; `low`: at low priority (background work that mustn't

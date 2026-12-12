@@ -38,6 +38,72 @@ pub struct Envelope {
     pub bins: Mutex<Vec<Bin>>,
     pub done: AtomicBool,
     stop: AtomicBool,
+    /// What else the sound told us (once `done`).
+    pub found: Mutex<Found>,
+}
+
+/// Found while reading the sound, for the sound actions.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Found {
+    /// Mean power of the left and right channel.
+    pub channel_power: [f64; 2],
+    /// The two channels were identical throughout (a mono recording).
+    pub mono: bool,
+    /// Hum energy at 50 Hz's and at 60 Hz's overtones.
+    pub hum: [f64; 2],
+}
+
+impl Found {
+    /// One side near-silent, or far quieter than the other (10 dB): the
+    /// side that has the sound.
+    pub fn one_sided(&self) -> Option<usize> {
+        let [l, r] = self.channel_power;
+        if self.mono || l.max(r) < 1e-9 {
+            return None;
+        }
+        (l.max(r) / l.min(r).max(1e-12) > 10.0).then_some(if l >= r { 0 } else { 1 })
+    }
+
+    /// Which mains the hum is at, if any: 50 or 60.
+    pub fn mains(&self) -> u32 {
+        if self.hum[1] > self.hum[0] * 1.3 { 60 } else { 50 }
+    }
+}
+
+/// Mains hum's overtones (at 50 and at 60 Hz), measured over 0.2 s blocks
+/// (fine enough to tell 50 from 60).
+struct HumMeter {
+    block: Vec<f32>,
+    power: [f64; 2],
+}
+
+impl HumMeter {
+    const LEN: usize = (RATE / 5) as usize;
+
+    fn push(&mut self, x: f32) {
+        self.block.push(x);
+        if self.block.len() == Self::LEN {
+            for (i, mains) in [50.0f32, 60.0].into_iter().enumerate() {
+                for k in 1..=3 {
+                    self.power[i] += goertzel(&self.block, mains * k as f32) as f64;
+                }
+            }
+            self.block.clear();
+        }
+    }
+}
+
+/// The power of one frequency in a block of samples.
+fn goertzel(block: &[f32], freq: f32) -> f32 {
+    let w = TAU * freq / RATE as f32;
+    let c = 2.0 * w.cos();
+    let (mut s1, mut s2) = (0.0f32, 0.0f32);
+    for &x in block {
+        let s0 = x + c * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    (s1 * s1 + s2 * s2 - c * s1 * s2) / (block.len() * block.len()) as f32
 }
 
 const RATE: u32 = 16_000;
@@ -52,13 +118,14 @@ impl Envelope {
             bins: Mutex::new(Vec::new()),
             done: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            found: Mutex::new(Found::default()),
         });
         let e = env.clone();
         std::thread::spawn(move || {
             let child = crate::hw::ffmpeg(true)
                 .args(["-hide_banner", "-nostdin", "-loglevel", "error", "-i"])
                 .arg(&input)
-                .args(["-vn", "-ac", "1", "-ar", &RATE.to_string(), "-f", "f32le", "pipe:1"])
+                .args(["-vn", "-ac", "2", "-ar", &RATE.to_string(), "-f", "f32le", "pipe:1"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -69,8 +136,11 @@ impl Envelope {
             };
             let mut out = child.stdout.take().unwrap();
             let per_bin = ((secs_per_bin * RATE as f64) as usize).max(1);
-            let mut buf = vec![0u8; per_bin * 4];
+            // Two channels, interleaved.
+            let mut buf = vec![0u8; per_bin * 8];
             let mut batch = Vec::new();
+            let (mut ch_sum, mut frames, mut differ) = ([0.0f64; 2], 0u64, false);
+            let mut hum = HumMeter { block: Vec::with_capacity(HumMeter::LEN), power: [0.0; 2] };
             while !e.stop.load(Ordering::Relaxed) {
                 let mut filled = 0;
                 while filled < buf.len() {
@@ -79,14 +149,27 @@ impl Envelope {
                         Ok(n) => filled += n,
                     }
                 }
-                if filled < 4 {
+                if filled < 8 {
                     break;
                 }
-                let samples: Vec<f32> =
-                    buf[..filled / 4 * 4].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                let both: Vec<f32> =
+                    buf[..filled / 8 * 8].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                let samples: Vec<f32> = both
+                    .chunks_exact(2)
+                    .map(|lr| {
+                        ch_sum[0] += (lr[0] * lr[0]) as f64;
+                        ch_sum[1] += (lr[1] * lr[1]) as f64;
+                        differ |= lr[0] != lr[1];
+                        let m = (lr[0] + lr[1]) / 2.0;
+                        hum.push(m);
+                        m
+                    })
+                    .collect();
+                frames += samples.len() as u64;
                 let n = samples.len() as f32;
                 let rms = (samples.iter().map(|s| s * s).sum::<f32>() / n).sqrt();
-                let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                // The peak of either channel (not of their mix): what clips.
+                let peak = both.iter().fold(0.0f32, |m, s| m.max(s.abs()));
                 let crossings = samples.windows(2).filter(|w| (w[0] >= 0.0) != (w[1] >= 0.0)).count() as f32;
                 batch.push(Bin { rms, peak, bright: crossings / n });
                 if batch.len() >= 200 {
@@ -97,6 +180,9 @@ impl Envelope {
                 }
             }
             e.bins.lock().unwrap().append(&mut batch);
+            let n = frames.max(1) as f64;
+            *e.found.lock().unwrap() =
+                Found { channel_power: [ch_sum[0] / n, ch_sum[1] / n], mono: !differ, hum: hum.power };
             e.done.store(true, Ordering::Relaxed);
             child.kill().ok();
             child.wait().ok();
@@ -106,6 +192,37 @@ impl Envelope {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Roughly how loud it is over `from..to` seconds (LUFS, as EBU R128
+    /// gates it, but without its K-weighting: within a dB or so for
+    /// speech). None until it's read, or if it's silent.
+    pub fn loudness(&self, from: f64, to: f64) -> Option<f32> {
+        if !self.done.load(Ordering::Relaxed) {
+            return None;
+        }
+        let bins = self.bins.lock().unwrap();
+        let found = *self.found.lock().unwrap();
+        // Mean square of the mid (L+R)/2 → the sum over channels, as R128
+        // counts it (a mono file is one channel).
+        let channels = if found.mono { 1.0 } else { 2.0 };
+        let per = ((0.4 / self.secs_per_bin).round() as usize).max(1);
+        let (a, b) = ((from / self.secs_per_bin) as usize, ((to / self.secs_per_bin) as usize).min(bins.len()));
+        if a >= b {
+            return None;
+        }
+        let blocks: Vec<f64> = bins[a..b]
+            .chunks(per)
+            .map(|c| c.iter().map(|x| (x.rms as f64).powi(2)).sum::<f64>() / c.len() as f64 * channels)
+            .collect();
+        let lufs = |p: f64| -0.691 + 10.0 * p.max(1e-12).log10();
+        let gated = |floor: f64| -> Option<f64> {
+            let kept: Vec<f64> = blocks.iter().copied().filter(|p| lufs(*p) > floor).collect();
+            (!kept.is_empty()).then(|| kept.iter().sum::<f64>() / kept.len() as f64)
+        };
+        let first = gated(-70.0)?;
+        let integrated = gated(lufs(first) - 10.0)?;
+        Some(lufs(integrated) as f32)
     }
 }
 
@@ -165,7 +282,18 @@ fn film(thickness: f32) -> [f32; 3] {
     c.map(|v| (grey + (v - grey) * 1.6).clamp(0.0, 1.0))
 }
 
+/// The waveform at the size asked: silk for the small strip, neon
+/// ribbons when it's big (the theatre).
 pub fn render(p: &Params<'_>) -> Image {
+    if is_neon(p.height, p.scale) { neon(p) } else { silk(p) }
+}
+
+/// Whether a waveform this tall (device pixels) is drawn as neon ribbons.
+pub fn is_neon(height: usize, scale: f32) -> bool {
+    height as f32 >= 110.0 * scale.max(0.5)
+}
+
+fn silk(p: &Params<'_>) -> Image {
     let (w, h) = (p.width.max(2), p.height.max(2));
     let s = p.scale.max(0.5);
     let cy = h as f32 / 2.0;
@@ -318,6 +446,364 @@ pub fn render(p: &Params<'_>) -> Image {
         }
     }
     Image { width: w, height: h, bgra }
+}
+
+// ------------------------------------------------------------- neon ribbons
+
+/// The neon sweep: orange, red-pink, magenta, violet, blue, cyan.
+const NEON: [[f32; 3]; 6] = [
+    [1.00, 0.55, 0.12],
+    [1.00, 0.22, 0.30],
+    [1.00, 0.16, 0.72],
+    [0.62, 0.22, 1.00],
+    [0.28, 0.38, 1.00],
+    [0.20, 0.85, 1.00],
+];
+
+fn neon_colour(c: f32) -> [f32; 3] {
+    let c = c.clamp(0.0, 1.0) * (NEON.len() - 1) as f32;
+    let i = (c as usize).min(NEON.len() - 2);
+    let f = c - i as f32;
+    mix(NEON[i], NEON[i + 1], f * f * (3.0 - 2.0 * f))
+}
+
+/// The big waveform. Kept true: how far the ribbons spread is the sound's
+/// loudness (smoothed to the screen, never meaningfully above it), silence
+/// pulls everything onto one thin line, and the colour leans on how bright
+/// the sound is (hiss and s's toward cyan) as it sweeps along the time.
+/// Everything else is light: five ribbons of fine threads twisting through
+/// that envelope, their edges glowing hardest, a bloom and a coloured haze.
+fn neon(p: &Params<'_>) -> Image {
+    let (w, h) = (p.width.max(2), p.height.max(2));
+    let s = p.scale.max(0.5);
+    let cy = h as f32 / 2.0;
+    let (amp, _peak, bright, loudness) = columns(p, w);
+    let wf = w as f32;
+    let r = |div: f32| ((wf / div) as usize).max(1);
+
+    // The envelope: true at screen scale, then smoothed, but never above
+    // the truth by more than 2 px; silence is a thin line.
+    let truth: Vec<f32> = smooth(&amp, r(260.0)).iter().map(|a| h as f32 * 0.42 * a.clamp(0.0, 1.0)).collect();
+    let env: Vec<f32> = smooth(&truth, r(90.0)).iter().zip(&truth).map(|(sm, t)| sm.min(t + 2.0 * s).max(1.5 * s)).collect();
+    // The colour: mostly a sweep along the whole recording, leaning on the
+    // sound's brightness.
+    let bright_s = smooth(&bright, r(18.0));
+    let hue: Vec<f32> = (0..w)
+        .map(|x| {
+            let u = ((p.from + (p.to - p.from) * x as f64 / wf as f64) / p.to.max(1e-6)) as f32;
+            0.3 * (bright_s[x] * 1.2 - 0.05).clamp(0.0, 1.0) + 0.7 * u
+        })
+        .collect();
+    // How the ribbons twist: faster where the sound is noisy; drifting
+    // slowly with time (faster while playing).
+    let period = (h as f32).clamp(200.0 * s, 480.0 * s);
+    let noisy = smooth(&bright, r(40.0));
+    let liveliness = 0.6 + 0.8 * p.energy;
+    let mut base = vec![0.0f32; w];
+    let mut acc_phase = -p.t * 0.35 * liveliness;
+    for x in 0..w {
+        acc_phase += TAU / period * (0.6 + 0.8 * noisy[x]);
+        base[x] = acc_phase;
+    }
+
+    const RIBBONS: usize = 5;
+    let threads = ((h as f32 / s / 12.0) as usize).clamp(8, 30);
+    let line = Falloff::new(0.6 * s, 2.4 * s);
+    // Brighter than the prototype it came from.
+    let boost = 1.35;
+
+    // Each worker draws its own columns: the threads into `fine`, the
+    // ribbons' edges into `edges` (they get a bloom of their own).
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 4);
+    let chunk = w.div_ceil(workers);
+    let parts: Vec<(usize, Vec<[f32; 3]>, Vec<[f32; 3]>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|n| {
+                let (x0, x1) = (n * chunk, ((n + 1) * chunk).min(w));
+                let (env, hue, base, loudness, line) = (&env, &hue, &base, &loudness, &line);
+                scope.spawn(move || {
+                    let sw = x1.saturating_sub(x0);
+                    let mut fine = vec![[0.0f32; 3]; sw * h];
+                    let mut edges = vec![[0.0f32; 3]; sw * h];
+                    // A ribbon's two edges (-1..1) at column x.
+                    let ribbon = |r: usize, x: usize| {
+                        let (rf, b) = (r as f32, base[x]);
+                        let a = 1.0 + 0.37 * rf;
+                        let o = 1.7 * rf;
+                        let centre = 0.42 * (b * a * 0.7 + o).sin() + 0.12 * (b * 2.3 + o * 1.3).sin();
+                        let half = 0.5 * (b * a + o + 1.1 + 0.6 * (b * 0.21 + rf).sin()).sin();
+                        ((centre + half).clamp(-1.0, 1.0), (centre - half).clamp(-1.0, 1.0))
+                    };
+                    for x in x0..x1 {
+                        let xf = x as f32;
+                        let gain = boost * (0.55 + 0.9 * loudness[x]);
+                        for r in 0..RIBBONS {
+                            let (e1, e2) = ribbon(r, x);
+                            let (p1, p2) = if x == 0 { (e1, e2) } else { ribbon(r, x - 1) };
+                            // Where it twists (the edges cross) it glows.
+                            let fold = (1.0 - (e1 - e2).abs() / 0.22).clamp(0.0, 1.0);
+                            let c = neon_colour(hue[x] + 0.06 * (r as f32 - RIBBONS as f32 / 2.0) / RIBBONS as f32 + 0.08 * fold);
+                            let (a, pa) = (env[x], env[x.saturating_sub(1)]);
+                            for k in 0..threads {
+                                let t = k as f32 / (threads - 1) as f32;
+                                let y = cy - a * (e1 + (e2 - e1) * t);
+                                let y0 = cy - pa * (p1 + (p2 - p1) * t);
+                                let edge = k == 0 || k == threads - 1;
+                                let dots = 0.55 + 0.45 * (TAU * xf / (2.6 * s) + 1.9 * k as f32).cos();
+                                let g = if edge { 0.34 } else { 0.12 * dots } * gain * (1.0 + 0.8 * fold);
+                                let buf = if edge { &mut edges } else { &mut fine };
+                                let (lo, hi) = (y0.min(y), y0.max(y));
+                                // A steep run spreads its light over its length.
+                                let spread = 1.0 / (1.0 + (hi - lo) / (1.2 * s)).sqrt();
+                                let top = (lo - line.reach()).max(0.0) as usize;
+                                let bottom = ((hi + line.reach()) as usize).min(h - 1);
+                                for py in top..=bottom {
+                                    let yf = py as f32 + 0.5;
+                                    let d = if yf < lo { lo - yf } else if yf > hi { yf - hi } else { 0.0 };
+                                    let k = line.at(d) * g * spread;
+                                    if k > 0.0005 {
+                                        let px = &mut buf[py * sw + (x - x0)];
+                                        for ch in 0..3 {
+                                            px[ch] += c[ch] * k;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (x0, fine, edges)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut img = vec![[0.0f32; 3]; w * h];
+    let mut edges = vec![[0.0f32; 3]; w * h];
+    for (x0, fine, e) in parts {
+        let sw = fine.len() / h;
+        for y in 0..h {
+            img[y * w + x0..y * w + x0 + sw].copy_from_slice(&fine[y * sw..(y + 1) * sw]);
+            edges[y * w + x0..y * w + x0 + sw].copy_from_slice(&e[y * sw..(y + 1) * sw]);
+        }
+    }
+
+    // The edges glow hardest: their own bloom.
+    let (small, sw, sh) = shrink(&edges, w, h, 2);
+    let e_glow = blur(&small, sw, sh, 1.5 * s);
+    let ex = Stretch::new(w, sw, 2);
+    let ey = Stretch::new(h, sh, 2);
+    par_rows(&mut img, w, h, |y, row| {
+        for (x, px) in row.iter_mut().enumerate() {
+            let g = ex.sample(&ey, &e_glow, sw, x, y);
+            let e = edges[y * w + x];
+            for ch in 0..3 {
+                px[ch] += e[ch] + 2.4 * g[ch];
+            }
+        }
+    });
+    // A fine line along the middle, so silence still reads.
+    for x in 0..w {
+        let c = neon_colour(hue[x]);
+        for dy in -3i32..=3 {
+            let y = cy as i32 + dy;
+            if y >= 0 && (y as usize) < h {
+                let k = (-((y as f32 + 0.5 - cy) / (0.9 * s)).powi(2)).exp() * 0.4 * boost;
+                for ch in 0..3 {
+                    img[y as usize * w + x][ch] += c[ch] * k;
+                }
+            }
+        }
+    }
+    // Outside the cut: a grey ghost.
+    let cut_a = ((p.cut.0 - p.from) / (p.to - p.from) * wf as f64) as f32;
+    let cut_b = ((p.cut.1 - p.from) / (p.to - p.from) * wf as f64) as f32;
+    for y in 0..h {
+        for x in 0..w {
+            let xf = x as f32;
+            if xf < cut_a || xf > cut_b {
+                let px = &mut img[y * w + x];
+                let g = (px[0] + px[1] + px[2]) / 3.0 * 0.18;
+                *px = [g; 3];
+            }
+        }
+    }
+    // The playhead: a thin beam, and a flare where it crosses the middle.
+    if let Some(at) = p.playhead.filter(|at| *at >= p.from && *at <= p.to) {
+        let px = ((at - p.from) / (p.to - p.from) * wf as f64) as f32;
+        let x = px as i32;
+        for y in 0..h {
+            for xi in x - 1..=x + 1 {
+                if xi >= 0 && (xi as usize) < w {
+                    let v = &mut img[y * w + xi as usize];
+                    for ch in 0..3 {
+                        v[ch] += 0.25;
+                    }
+                }
+            }
+        }
+        let reach = (15.0 * s) as i32;
+        for dy in -reach..=reach {
+            for dx in -reach..=reach {
+                let (xi, yi) = (x + dx, cy as i32 + dy);
+                if xi >= 0 && yi >= 0 && (xi as usize) < w && (yi as usize) < h {
+                    let k = 3.0 * (-(dx as f32 / (5.0 * s)).powi(2) - (dy as f32 / (5.0 * s)).powi(2)).exp();
+                    let v = &mut img[yi as usize * w + xi as usize];
+                    for ch in 0..3 {
+                        v[ch] += k;
+                    }
+                }
+            }
+        }
+    }
+    // Light: a tight and a wide bloom, and a coloured haze round it all,
+    // added up small and stretched back once.
+    let (small, sw, sh) = shrink(&img, w, h, 4);
+    let tight = blur(&small, sw, sh, 1.5 * s / 4.0);
+    let wide = blur(&small, sw, sh, 7.0 * s / 4.0);
+    let (tiny, tw, th) = shrink(&small, sw, sh, 4);
+    let haze = blur(&tiny, tw, th, 3.0 * s / 4.0);
+    let (hx, hy) = (Stretch::new(sw, tw, 4), Stretch::new(sh, th, 4));
+    let mut glow = vec![[0.0f32; 3]; sw * sh];
+    for y in 0..sh {
+        for x in 0..sw {
+            let hz = hx.sample(&hy, &haze, tw, x, y);
+            let (t, wd) = (tight[y * sw + x], wide[y * sw + x]);
+            glow[y * sw + x] = std::array::from_fn(|ch| t[ch] + 1.4 * wd[ch] + 0.6 * hz[ch]);
+        }
+    }
+    let (gx, gy) = (Stretch::new(w, sw, 4), Stretch::new(h, sh, 4));
+    let mut bgra = vec![0u8; w * h * 4];
+    let opacity = p.opacity;
+    let rows = h.div_ceil(4).max(1);
+    std::thread::scope(|scope| {
+        for (n, out) in bgra.chunks_mut(rows * w * 4).enumerate() {
+            let (img, glow, gx, gy) = (&img, &glow, &gx, &gy);
+            scope.spawn(move || {
+                for (i, o) in out.chunks_exact_mut(4).enumerate() {
+                    let at = n * rows * w + i;
+                    let (x, y) = (at % w, at / w);
+                    let g = gx.sample(gy, glow, sw, x, y);
+                    let c: [f32; 3] = std::array::from_fn(|ch| img[at][ch] + g[ch]);
+                    // Tone: soft-clip the light; where it piles up, burn
+                    // toward white.
+                    let l = c[0].max(c[1]).max(c[2]) + 1e-6;
+                    let lit = 1.0 - (-1.3 * l).exp();
+                    let white = ((l - 2.0) / 4.0).clamp(0.0, 1.0).powf(1.3);
+                    let v = c.map(|v| v * lit / l * (1.0 - 0.8 * white) + 0.8 * white * lit);
+                    let a = v[0].max(v[1]).max(v[2]).min(1.0) * opacity;
+                    if a > 0.002 {
+                        let k = opacity / a;
+                        o[0] = to_byte(v[2] * k);
+                        o[1] = to_byte(v[1] * k);
+                        o[2] = to_byte(v[0] * k);
+                        o[3] = to_byte(a);
+                    }
+                }
+            });
+        }
+    });
+    Image { width: w, height: h, bgra }
+}
+
+/// `img` shrunk `down` times (each block's average).
+fn shrink(img: &[[f32; 3]], w: usize, h: usize, down: usize) -> (Vec<[f32; 3]>, usize, usize) {
+    let (sw, sh) = ((w / down).max(1), (h / down).max(1));
+    let mut small = vec![[0.0f32; 3]; sw * sh];
+    for y in 0..(sh * down).min(h) {
+        let row = &mut small[(y / down) * sw..(y / down + 1) * sw];
+        for x in 0..(sw * down).min(w) {
+            let v = img[y * w + x];
+            let px = &mut row[x / down];
+            for ch in 0..3 {
+                px[ch] += v[ch];
+            }
+        }
+    }
+    let n = (down * down) as f32;
+    for px in &mut small {
+        *px = px.map(|v| v / n);
+    }
+    (small, sw, sh)
+}
+
+/// A gaussian blur (`sigma` in this image's own pixels), across then down.
+fn blur(img: &[[f32; 3]], w: usize, h: usize, sigma: f32) -> Vec<[f32; 3]> {
+    let sg = sigma.max(0.3);
+    let reach = (sg * 3.0).ceil() as i32;
+    let kernel: Vec<f32> = {
+        let k: Vec<f32> = (-reach..=reach).map(|i| (-(i as f32 / sg).powi(2) / 2.0).exp()).collect();
+        let total: f32 = k.iter().sum();
+        k.iter().map(|v| v / total).collect()
+    };
+    let pass = |src: &[[f32; 3]], horizontal: bool| -> Vec<[f32; 3]> {
+        let mut out = vec![[0.0f32; 3]; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let mut sum = [0.0f32; 3];
+                for (j, k) in kernel.iter().enumerate() {
+                    let d = j as i32 - reach;
+                    let (xx, yy) = if horizontal {
+                        ((x as i32 + d).clamp(0, w as i32 - 1) as usize, y)
+                    } else {
+                        (x, (y as i32 + d).clamp(0, h as i32 - 1) as usize)
+                    };
+                    let v = src[yy * w + xx];
+                    for ch in 0..3 {
+                        sum[ch] += v[ch] * k;
+                    }
+                }
+                out[y * w + x] = sum;
+            }
+        }
+        out
+    };
+    pass(&pass(img, true), false)
+}
+
+/// Stretching a small image back up, along one axis: for each full-size
+/// pixel, the two small pixels either side and how far between.
+struct Stretch(Vec<(usize, usize, f32)>);
+
+impl Stretch {
+    fn new(full: usize, small: usize, down: usize) -> Self {
+        Self(
+            (0..full)
+                .map(|i| {
+                    let f = ((i as f32 + 0.5) / down as f32 - 0.5).clamp(0.0, (small - 1) as f32);
+                    let i0 = f as usize;
+                    (i0, (i0 + 1).min(small - 1), f - i0 as f32)
+                })
+                .collect(),
+        )
+    }
+
+    /// The small image `img` (`sw` wide) at full-size pixel (x, y); `self`
+    /// is the across stretch, `ys` the down one.
+    fn sample(&self, ys: &Stretch, img: &[[f32; 3]], sw: usize, x: usize, y: usize) -> [f32; 3] {
+        let (x0, x1, tx) = self.0[x];
+        let (y0, y1, ty) = ys.0[y];
+        let (a, b, c, d) = (img[y0 * sw + x0], img[y0 * sw + x1], img[y1 * sw + x0], img[y1 * sw + x1]);
+        std::array::from_fn(|ch| {
+            let top = a[ch] + (b[ch] - a[ch]) * tx;
+            let bottom = c[ch] + (d[ch] - c[ch]) * tx;
+            top + (bottom - top) * ty
+        })
+    }
+}
+
+/// Runs `f` on each row of `img`, a few rows to a thread.
+fn par_rows(img: &mut [[f32; 3]], w: usize, h: usize, f: impl Fn(usize, &mut [[f32; 3]]) + Sync) {
+    let rows = h.div_ceil(4).max(1);
+    std::thread::scope(|scope| {
+        for (n, chunk) in img.chunks_mut(rows * w).enumerate() {
+            let f = &f;
+            scope.spawn(move || {
+                for (r, row) in chunk.chunks_mut(w).enumerate() {
+                    f(n * rows + r, row);
+                }
+            });
+        }
+    });
 }
 
 /// One thread's columns of the light buffer; writes outside them are dropped.

@@ -33,6 +33,8 @@ pub struct Look {
     pub opacity: f32,
     pub flow: f32,
     pub t: f32,
+    /// Little bubbles inside for what's being done (see `bubble::mark`).
+    pub marks: Option<usize>,
 }
 
 /// Made-up "sound" for the rim: slow waves, stronger when busy.
@@ -76,6 +78,7 @@ pub fn bubble_with(
         glass: look.glass,
         fill: look.fill,
         inside,
+        marks: look.marks,
     });
     let side = img.side as u32;
     let Some(buffer) = image::RgbaImage::from_raw(side, side, img.bgra) else { return };
@@ -135,8 +138,12 @@ pub fn wave(window: &mut Window, bounds: Bounds<gpui::Pixels>, params: WaveLook<
     if w < 2.0 || h < 2.0 {
         return;
     }
-    let key = (params.playhead.map(|p| (p * 1000.0) as i64), (params.cut.0 * 1000.0) as i64, (params.cut.1 * 1000.0) as i64);
     let size = (w as usize, h as usize);
+    if crate::wave::is_neon(size.1, scale) {
+        neon_wave(window, bounds, params, scale, size, cache, memo);
+        return;
+    }
+    let key = (params.playhead.map(|p| (p * 1000.0) as i64), (params.cut.0 * 1000.0) as i64, (params.cut.1 * 1000.0) as i64);
     if let Some(m) = memo.borrow().as_ref() {
         let busy = params.energy > 0.5 || m.key != key;
         let every = std::time::Duration::from_millis(if busy { 33 } else { 83 });
@@ -162,7 +169,82 @@ pub fn wave(window: &mut Window, bounds: Bounds<gpui::Pixels>, params: WaveLook<
     let Some(buffer) = image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bgra) else { return };
     let data = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(buffer)]));
     picture(window, bounds, 0.0, &data, cache);
-    *memo.borrow_mut() = Some(WaveDrawn { at: Instant::now(), image: data, size, key });
+    *memo.borrow_mut() = Some(WaveDrawn { at: Instant::now(), image: data, size, key, wanted: None });
+}
+
+/// The big waveform (the theatre's). Its ribbons are too costly to draw
+/// every frame, so they're drawn once and kept: again only when the size
+/// settles somewhere new, the sound is still being read, or it fades. The
+/// cut and the playhead are laid over them.
+fn neon_wave(
+    window: &mut Window,
+    bounds: Bounds<gpui::Pixels>,
+    params: WaveLook<'_>,
+    scale: f32,
+    dims: (usize, usize),
+    cache: &Cache,
+    memo: &WaveMemo,
+) {
+    let loading = !params.env.done.load(std::sync::atomic::Ordering::Relaxed);
+    let key = (None, -1, (params.opacity * 20.0).round() as i64);
+    let redraw = match memo.borrow_mut().as_mut() {
+        None => true,
+        // A new size: keep stretching the old picture while it's changing
+        // (the theatre opening); draw anew once it's held for a moment.
+        Some(m) if m.size != dims => match m.wanted {
+            Some((want, since)) if want == dims => since.elapsed() >= Duration::from_millis(150),
+            _ => {
+                m.wanted = Some((dims, Instant::now()));
+                false
+            }
+        },
+        Some(m) => m.key != key || (loading && m.at.elapsed() > Duration::from_millis(400)),
+    };
+    if redraw {
+        let img = crate::wave::render(&crate::wave::Params {
+            width: dims.0,
+            height: dims.1,
+            env: params.env,
+            from: 0.0,
+            to: params.duration,
+            t: 0.0,
+            energy: 0.0,
+            playhead: None,
+            cut: (0.0, params.duration),
+            scale,
+            opacity: params.opacity,
+        });
+        if let Some(buffer) = image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bgra) {
+            let data = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(buffer)]));
+            *memo.borrow_mut() = Some(WaveDrawn { at: Instant::now(), image: data, size: dims, key, wanted: None });
+        }
+    }
+    let Some(image) = memo.borrow().as_ref().map(|m| m.image.clone()) else { return };
+    picture(window, bounds, 0.0, &image, cache);
+
+    let (x0, y0) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+    let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let at = |t: f64| x0 + bw * (t / params.duration.max(1e-6)).clamp(0.0, 1.0) as f32;
+    let quad = |window: &mut Window, x: f32, y: f32, w: f32, h: f32, r: f32, c: gpui::Hsla| {
+        if w > 0.0 && h > 0.0 {
+            window.paint_quad(gpui::fill(Bounds::new(point(px(x), px(y)), size(px(w), px(h))), c).corner_radii(px(r)));
+        }
+    };
+    // Outside the cut: veiled, nearly to the dark.
+    let veil = gpui::hsla(0.0, 0.0, 0.045, 0.8 * params.opacity);
+    let (a, b) = (at(params.cut.0), at(params.cut.1));
+    quad(window, x0, y0, a - x0, bh, 0.0, veil);
+    quad(window, b, y0, x0 + bw - b, bh, 0.0, veil);
+    // The playhead: a thin beam, and a flare where it crosses the middle.
+    if let Some(t) = params.playhead {
+        let x = at(t);
+        let cy = y0 + bh / 2.0;
+        let o = params.opacity;
+        quad(window, x - 0.75, y0, 1.5, bh, 0.0, gpui::hsla(0.6, 0.3, 0.95, 0.55 * o));
+        for (r, a) in [(22.0, 0.05), (12.0, 0.12), (6.0, 0.3), (3.0, 0.9)] {
+            quad(window, x - r, cy - r, 2.0 * r, 2.0 * r, r, gpui::hsla(0.6, 0.4, 0.97, a * o));
+        }
+    }
 }
 
 /// The last waveform drawn.
@@ -173,6 +255,9 @@ pub struct WaveDrawn {
     image: Arc<gpui::RenderImage>,
     size: (usize, usize),
     key: (Option<i64>, i64, i64),
+    /// A size it's been asked for lately, and since when (the big
+    /// waveform waits for the size to settle before drawing anew).
+    wanted: Option<((usize, usize), Instant)>,
 }
 
 pub struct WaveLook<'a> {

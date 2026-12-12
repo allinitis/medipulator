@@ -49,6 +49,9 @@ pub struct Params<'a> {
     /// A picture seen through the bubble (the file it holds), magnified a
     /// little like a lens, and how strongly (0..1).
     pub inside: Option<(&'a crate::frames::Picture, f32)>,
+    /// Some(n): instead of the drifting decoration, `n` larger bubbles
+    /// slowly circling inside, one per thing being done (see `mark`).
+    pub marks: Option<usize>,
 }
 
 /// An image of the bubble, centred: `side` × `side` pixels, BGRA, straight
@@ -84,7 +87,15 @@ pub fn render(p: &Params<'_>) -> Image {
     };
 
     let tint = hsl_to_rgb(p.hue, 0.85, 0.6);
-    let bubbles = inner_bubbles(p.flow);
+    let bubbles = match p.marks {
+        Some(n) => (0..n)
+            .map(|i| {
+                let (x, y, r) = mark(i, n, p.flow);
+                Inner { x, y, r, hue: hash(i as f32 * 3.3 + 0.4), alpha: 0.95 }
+            })
+            .collect(),
+        None => inner_bubbles(p.flow),
+    };
     // Two window highlights, as light directions.
     let key = normalize([-0.42, -0.55, 0.72]);
     let fill = normalize([0.55, 0.50, 0.67]);
@@ -244,6 +255,21 @@ struct Inner {
     alpha: f32,
 }
 
+/// Where the `i`th of `n` marks is: (x, y, radius), in units of the big
+/// bubble's radius from its centre (y down). They circle slowly in the lower
+/// half, clear of the rim and the highlight.
+pub fn mark(i: usize, n: usize, flow: f32) -> (f32, f32, f32) {
+    let n = n.max(1) as f32;
+    let fi = i as f32;
+    let r = if n > 4.0 { 0.13 } else { 0.16 };
+    // Spread round a ring, turning slowly, each bobbing a little.
+    let a = std::f32::consts::TAU * fi / n + 0.04 * flow + 0.6;
+    let ring = if n <= 1.0 { 0.0 } else { 0.38 };
+    let x = ring * a.cos() + 0.03 * (0.5 * flow + fi * 1.7).sin();
+    let y = 0.12 + 0.75 * ring * a.sin() + 0.03 * (0.37 * flow + fi * 2.3).cos();
+    (x, y, r)
+}
+
 /// Bubbles drifting up through the big one, each on its own loop.
 fn inner_bubbles(flow: f32) -> Vec<Inner> {
     (0..INNER_BUBBLES)
@@ -321,6 +347,7 @@ pub fn write_png(
         glass,
         fill,
         inside: None,
+        marks: None,
     };
     let img = render(&p);
     let side = img.side;
@@ -361,6 +388,7 @@ pub fn write_icon(path: &str, side: u32) -> anyhow::Result<()> {
         glass: 0.0,
         fill: 0.55,
         inside: None,
+        marks: None,
     };
     let img = render(&p);
     let n = img.side as u32;

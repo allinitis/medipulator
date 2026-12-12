@@ -6,31 +6,36 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
 use anyhow::{Context as _, Result, bail};
 
 use crate::media::{self, Media};
-use crate::verbs::{self, Trim, Verb};
+use crate::recipe::{self, Action, Extra, Output, Prepared, Recipe, Timeline};
 use crate::speech;
+use crate::verbs::Trim;
 
 /// What to do to a file.
 #[derive(Clone, Debug)]
-pub enum Action {
-    Verb(Verb, Trim),
+pub enum Job {
+    /// Make something of it.
+    Make(Recipe),
     /// Send it somewhere (made into something first, if asked).
     Send(Sending),
     /// Stitch these together, in this order, each with its own cut.
     Join(Vec<(PathBuf, Trim)>),
 }
 
-impl Action {
+impl Job {
     pub fn label(&self) -> String {
         match self {
-            Action::Verb(v, _) => v.label().into(),
-            Action::Send(s) => match &s.first {
-                Some((v, _)) => format!("{} → {}", v.label(), s.dest.name),
+            Job::Make(r) => r.label(),
+            Job::Send(s) => match &s.first {
+                Some(r) => format!("{} → {}", r.label(), s.dest.name),
                 None => format!("to {}", s.dest.name),
             },
-            Action::Join(_) => "Join".into(),
+            Job::Join(_) => "Join".into(),
         }
     }
 }
@@ -40,7 +45,7 @@ pub struct Sending {
     pub dest: crate::dest::Destination,
     pub details: crate::dest::Details,
     /// Make it into this first, and send that.
-    pub first: Option<(Verb, Trim)>,
+    pub first: Option<Recipe>,
 }
 
 #[derive(Debug)]
@@ -52,15 +57,15 @@ pub enum Update {
     Done(Result<PathBuf, String>),
 }
 
-pub fn spawn(input: PathBuf, action: Action) -> async_channel::Receiver<Update> {
-    spawn_named(input, action, None).0
+pub fn spawn(input: PathBuf, job: Job) -> async_channel::Receiver<Update> {
+    spawn_named(input, job, None).0
 }
 
-/// A job that can be stopped (set the flag) and, for a verb, given its
-/// result's name (without the extension).
+/// A job that can be stopped (set the flag) and given its result's name
+/// (without the extension).
 pub fn spawn_named(
     input: PathBuf,
-    action: Action,
+    job: Job,
     name: Option<String>,
 ) -> (async_channel::Receiver<Update>, Arc<AtomicBool>) {
     let (tx, rx) = async_channel::unbounded();
@@ -68,10 +73,10 @@ pub fn spawn_named(
     let flag = stop.clone();
     std::thread::spawn(move || {
         STOP.with(|s| *s.borrow_mut() = Some(flag));
-        let result = match &action {
-            Action::Verb(verb, trim) => run_verb(&input, *verb, trim, name.as_deref(), &tx),
-            Action::Send(sending) => send(&input, sending, &tx),
-            Action::Join(parts) => join(parts, &tx),
+        let result = match &job {
+            Job::Make(recipe) => make(&input, recipe, name.as_deref(), &tx),
+            Job::Send(sending) => send(&input, sending, &tx),
+            Job::Join(parts) => join(parts, &tx),
         };
         let result = if stopped() { Err(anyhow::anyhow!(STOPPED)) } else { result };
         tx.send_blocking(Update::Done(result.map_err(|e| format!("{e:#}")))).ok();
@@ -92,57 +97,368 @@ pub fn stopped() -> bool {
     STOP.with(|s| s.borrow().as_ref().is_some_and(|f| f.load(Ordering::Relaxed)))
 }
 
-fn run_verb(
-    input: &Path,
-    verb: Verb,
+// ---------------------------------------------------------------- analysis
+
+/// A file and its cut, as the analyses remember them.
+type Key = (PathBuf, u64, u64, u64);
+
+fn key(m: &Media, trim: &Trim) -> Key {
+    (m.path.clone(), m.size, trim.start.to_bits(), trim.end.map_or(u64::MAX, f64::to_bits))
+}
+
+type Spans = Arc<Vec<(f64, f64)>>;
+type Words = Arc<Vec<speech::Word>>;
+
+/// What's been worked out about each file and cut: the pauses, and the
+/// words. Shared by size guesses and the real thing, so the speech model
+/// runs once.
+static SPANS: LazyLock<Mutex<HashMap<Key, Spans>>> = LazyLock::new(Default::default);
+static WORDS: LazyLock<Mutex<HashMap<Key, Words>>> = LazyLock::new(Default::default);
+
+/// The kept stretches (pauses out), if they've been worked out already.
+pub fn known_spans(m: &Media, trim: &Trim) -> Option<Spans> {
+    SPANS.lock().unwrap().get(&key(m, trim)).cloned()
+}
+
+/// Works out what's needed and not yet known: the pauses and/or the words
+/// (fetching the speech model the first time). Progress 0..1.
+fn analyse(
+    m: &Media,
     trim: &Trim,
-    name: Option<&str>,
-    tx: &async_channel::Sender<Update>,
-) -> Result<PathBuf> {
-    let m = media::probe(input)?;
-    if !verb.fits(&m) {
-        bail!("{} can't be used on {}", verb.label(), m.name());
+    want_spans: bool,
+    want_words: bool,
+    mut progress: impl FnMut(f32),
+) -> Result<(Option<Spans>, Option<Words>)> {
+    let k = key(m, trim);
+    let mut spans = want_spans.then(|| SPANS.lock().unwrap().get(&k).cloned()).flatten();
+    let mut words = want_words.then(|| WORDS.lock().unwrap().get(&k).cloned()).flatten();
+    let need_spans = want_spans && spans.is_none();
+    let need_words = want_words && words.is_none();
+    if !need_spans && !need_words {
+        progress(1.0);
+        return Ok((spans, words));
     }
-    let out = verb.output_named(input, trim, name);
-    // Written under a temporary name, so a half-made file never looks finished.
-    let part = part_path(&out);
-    tx.send_blocking(Update::Progress(Some(0.0))).ok();
-    let progress = |f| {
-        tx.send_blocking(Update::Progress(Some(f))).ok();
-    };
-    let result = if verbs::SPEECH.contains(&verb) {
-        speech_job(&m, verb, trim, &part, progress)
-    } else {
-        encode(&m, verb, trim, &part, progress)
-    };
-    match result {
-        Ok(()) => {
-            std::fs::rename(&part, &out).context("moving the result into place")?;
-            Ok(out)
+    let audio = speech::decode(m, trim)?;
+    if stopped() {
+        bail!(STOPPED);
+    }
+    let decoded = if need_words { 0.06 } else { 1.0 };
+    progress(decoded);
+    if need_spans {
+        let s = Arc::new(speech::keep_spans(&audio, 0.6, 0.15));
+        if s.is_empty() {
+            bail!("it's all quiet: nothing would be left");
         }
-        Err(e) => {
-            std::fs::remove_file(&part).ok();
-            Err(e)
+        SPANS.lock().unwrap().insert(k.clone(), s.clone());
+        spans = Some(s);
+    }
+    if need_words {
+        // The first time, the model comes down first (most of the wait).
+        let fetch = speech::model_dir().is_none();
+        let start = if fetch { 0.5 } else { decoded };
+        speech::ensure_model(|f| progress(decoded + (start - decoded) * f))?;
+        let w = speech::words(&audio, |f| progress(start + (1.0 - start) * f))?;
+        if w.is_empty() {
+            bail!("no speech heard");
         }
+        let w = Arc::new(w);
+        WORDS.lock().unwrap().insert(k, w.clone());
+        words = Some(w);
+    }
+    progress(1.0);
+    Ok((spans, words))
+}
+
+/// The timeline and the captions file for this file under `recipe`,
+/// optionally only for a window of it (`from`, `len`: seconds of trimmed
+/// source). The caller removes `subs`.
+fn prepare(
+    spans: Option<&Spans>,
+    words: Option<&Words>,
+    captions: bool,
+    window: Option<(f64, f64)>,
+) -> Result<(Prepared, Option<Vec<speech::Word>>)> {
+    let full = Timeline { spans: spans.map(|s| s.to_vec()), speed: 1.0 };
+    let (timeline, shift) = match window {
+        Some((from, len)) => (full.window(from, len), from),
+        None => (full, 0.0),
+    };
+    let words = words.map(|w| {
+        let shifted: Vec<speech::Word> = w
+            .iter()
+            .map(|w| speech::Word { text: w.text.clone(), start: w.start - shift, end: w.end - shift })
+            .collect();
+        recipe::retime(&shifted, &timeline)
+    });
+    let subs = match (&words, captions) {
+        (Some(w), true) => {
+            // A plain name: the subtitles filter's path syntax is fussy.
+            let path = temp_path("captions", "srt");
+            std::fs::write(&path, speech::srt(&speech::cues(w)))?;
+            Some(path)
+        }
+        _ => None,
+    };
+    Ok((Prepared { timeline, subs, sound: Vec::new() }, words))
+}
+
+// ------------------------------------------------------------------- sound
+
+/// What the sound itself says about a file: which side has the sound, and
+/// which mains its hum is at. Read once per file (the whole sound).
+static FOUND: LazyLock<Mutex<HashMap<(PathBuf, u64), crate::wave::Found>>> = LazyLock::new(Default::default);
+
+fn found(m: &Media) -> crate::wave::Found {
+    let k = (m.path.clone(), m.size);
+    if let Some(f) = FOUND.lock().unwrap().get(&k) {
+        return *f;
+    }
+    let env = crate::wave::Envelope::start(m.path.clone(), m.duration);
+    while !env.done.load(Ordering::Relaxed) {
+        if stopped() {
+            env.stop();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    let f = *env.found.lock().unwrap();
+    FOUND.lock().unwrap().insert(k, f);
+    f
+}
+
+/// Level voices' plans, per file and cut.
+static PLANS: LazyLock<Mutex<HashMap<Key, Arc<crate::level::Plan>>>> = LazyLock::new(Default::default);
+
+/// Level voices' plan for `m` within `trim`, if it's been worked out.
+pub fn known_plan(m: &Media, trim: &Trim) -> Option<Arc<crate::level::Plan>> {
+    PLANS.lock().unwrap().get(&key(m, trim)).cloned()
+}
+
+/// Works out how to level the voices of `m` within `trim` (fetching the
+/// speakers model first, if `fetch` and it isn't here; without it, None).
+pub fn level_plan(m: &Media, trim: &Trim, fetch: bool, mut progress: impl FnMut(f32)) -> Result<Option<Arc<crate::level::Plan>>> {
+    if let Some(p) = known_plan(m, trim) {
+        progress(1.0);
+        return Ok(Some(p));
+    }
+    // A download takes the first half of the bar; listening the rest.
+    let (model, from) = match crate::level::model() {
+        Some(p) => (p, 0.0),
+        None if fetch => (crate::level::ensure_model(|f| progress(0.5 * f))?, 0.5),
+        None => return Ok(None),
+    };
+    let audio = speech::decode(m, trim)?;
+    progress(from + 0.1 * (1.0 - from));
+    let segments = crate::level::diarize(&model, &audio)?;
+    let plan = Arc::new(crate::level::plan(&audio, &segments));
+    progress(1.0);
+    PLANS.lock().unwrap().insert(key(m, trim), plan.clone());
+    Ok(Some(plan))
+}
+
+/// Level voices' filters for the result (`tl`: past any cuts), the
+/// commands written to a file that's then `script`; and whether the lift is
+/// big enough to want Clean up.
+fn level_filters(plan: Option<&crate::level::Plan>, tl: &Timeline) -> Result<(Vec<String>, Option<PathBuf>, bool)> {
+    match plan.filter(|p| p.useful()) {
+        Some(p) => {
+            let path = temp_path("level", "txt");
+            std::fs::write(&path, p.commands(tl))?;
+            Ok((crate::level::filters(&path), Some(path), p.max_boost > crate::level::CLEAN_ABOVE))
+        }
+        None => Ok((vec![crate::level::fallback()], None, false)),
     }
 }
 
-/// Runs all of a verb's passes, progress 0..1 across them.
-fn encode(m: &Media, verb: Verb, trim: &Trim, out: &Path, mut progress: impl FnMut(f32)) -> Result<()> {
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let passlog = std::env::temp_dir().join(format!("medipulator-{}-{n}", std::process::id()));
-    let length = trim.length(m);
+/// The sound's chain for `recipe` on `m`, before Normalise.
+fn sound_chain(m: &Media, recipe: &Recipe, active: &std::collections::BTreeSet<Action>, level: Vec<String>) -> Vec<String> {
+    let needs = (active.contains(&Action::BothEars) && recipe.sound.ear.is_none())
+        || (active.contains(&Action::RemoveHum) && recipe.sound.mains.is_none());
+    let f = if needs { found(m) } else { Default::default() };
+    // Both ears on a balanced file (asked for anyway): the louder side.
+    let ear = f.one_sided().unwrap_or(if f.channel_power[1] > f.channel_power[0] { 1 } else { 0 });
+    recipe.sound_chain(active, ear, f.mains(), level)
+}
+
+/// Normalise's first pass: how loud the edited sound is, measured by
+/// loudnorm itself (so the second pass lands on the target).
+fn measure_loudness(
+    m: &Media,
+    trim: &Trim,
+    timeline: &Timeline,
+    chain: &[String],
+    target: f32,
+    progress: impl FnMut(f32),
+) -> Result<crate::sound::Measured> {
+    let mut chain = chain.to_vec();
+    chain.push(crate::sound::measure_filter(target));
+    let (graph, args) = recipe::sound_only(timeline, chain);
+    let script = graph.map(|g| {
+        let path = temp_path("graph", "txt");
+        std::fs::write(&path, g).map(|_| path)
+    });
+    let script = script.transpose()?;
+    let mut cmd = crate::platform::tool("ffmpeg");
+    cmd.args(["-hide_banner", "-nostdin", "-y", "-loglevel", "info", "-nostats", "-progress", "pipe:1"])
+        .args(trim.input_args(m))
+        .arg("-i")
+        .arg(&m.path);
+    if let Some(p) = &script {
+        cmd.arg("-/filter_complex").arg(p);
+    }
+    cmd.args(&args).args(["-f", "null", crate::platform::NULL]);
+    let r = run_reading(cmd, timeline.length(trim.length(m)), progress);
+    if let Some(p) = script {
+        std::fs::remove_file(p).ok();
+    }
+    crate::sound::parse_measured(&r?).ok_or_else(|| anyhow::anyhow!("couldn't measure how loud it is"))
+}
+
+// ------------------------------------------------------------------ making
+
+fn make(input: &Path, recipe: &Recipe, name: Option<&str>, tx: &async_channel::Sender<Update>) -> Result<PathBuf> {
+    let m = media::probe(input)?;
+    if !recipe.fits(&m) {
+        bail!("{} can't be used on {}", recipe.label(), m.name());
+    }
+    // Asked for but impossible here: said, never silently dropped.
+    for (what, why) in recipe.left_out(&m) {
+        eprintln!("medipulator: {}: {what} left out ({why})", m.name());
+    }
+    let mut actions = recipe.active(&m);
+    let extras = recipe.active_extras(&m);
+    let output = recipe.output_for(&m);
+    let trim = recipe.trim;
+    let want_spans = actions.contains(&Action::Tighten);
+    let captions = actions.contains(&Action::Captions);
+    let want_words = captions || extras.iter().any(|e| e.listens());
+    let progress = |f: f32| {
+        tx.send_blocking(Update::Progress(Some(f.clamp(0.0, 1.0)))).ok();
+    };
+    progress(0.0);
+
+    // Shares of the bar: listening, then the main encode, then side files.
+    let listen = if want_words {
+        if speech::model_dir().is_none() { 0.5 } else { 0.3 }
+    } else if want_spans {
+        0.05
+    } else {
+        0.0
+    };
+    let side_sound = extras.contains(&Extra::Mp3);
+    let main_end = if output.is_none() { listen } else if side_sound { 0.9 } else { 1.0 };
+    let (spans, words) = analyse(&m, &trim, want_spans, want_words, |f| progress(listen * f))?;
+    let (mut prep, words) = prepare(spans.as_ref(), words.as_ref(), captions, None)?;
+    let secs = prep.timeline.length(trim.length(&m));
+    // Level voices: who speaks when (the speakers model, fetched the first
+    // time), then a gain for each. A big lift lifts the room too, so it
+    // brings Clean up along; and it's always normalised.
+    let mut level_script = None;
+    let mut level = Vec::new();
+    let listen = if actions.contains(&Action::LevelVoices) {
+        let share = if crate::level::model().is_some() { 0.2 } else { 0.45 };
+        let end = listen + (main_end - listen) * share;
+        let plan = level_plan(&m, &trim, true, |f| progress(listen + (end - listen) * f))?;
+        let (filters, script, clean) = level_filters(plan.as_deref(), &prep.timeline)?;
+        if let Some(p) = plan.as_deref() {
+            eprintln!(
+                "medipulator: {}: {} voices, levels {:?} dB, lifted by up to {:.1} dB{}",
+                m.name(),
+                p.levels.len(),
+                p.levels.iter().map(|l| (l * 10.0).round() / 10.0).collect::<Vec<_>>(),
+                p.max_boost,
+                if clean && !actions.contains(&Action::CleanUp) { "; cleaned up as well" } else { "" }
+            );
+        }
+        if clean {
+            actions.insert(Action::CleanUp);
+        }
+        actions.insert(Action::Normalise);
+        level = filters;
+        level_script = script;
+        end
+    } else {
+        listen
+    };
+    // The sound: its chain, then Normalise (measured first: a share of the
+    // bar between listening and making).
+    prep.sound = sound_chain(&m, recipe, &actions, level);
+    let listen = if actions.contains(&Action::Normalise) && output.is_some_and(|o| o != Output::Webp) {
+        let measure_end = listen + (main_end - listen) * 0.25;
+        let target = crate::sound::target_lufs(output);
+        let measured =
+            measure_loudness(&m, &trim, &prep.timeline, &prep.sound, target, |f| progress(listen + (measure_end - listen) * f))?;
+        prep.sound.extend(crate::sound::normalise_filters(target, Some(measured)));
+        measure_end
+    } else {
+        listen
+    };
+
+    let result = (|| -> Result<Option<PathBuf>> {
+        let mut main = None;
+        if let Some(out) = output {
+            let path = recipe.output_path(&m, name).expect("an output");
+            // Written under a temporary name, so a half-made file never looks finished.
+            let part = part_path(&path);
+            let r = encode(&m, out, &trim, &prep, secs, &part, |f| progress(listen + (main_end - listen) * f));
+            if let Err(e) = r {
+                std::fs::remove_file(&part).ok();
+                return Err(e);
+            }
+            std::fs::rename(&part, &path).context("moving the result into place")?;
+            main = Some(path);
+        }
+        let mut first_side = None;
+        for extra in &extras {
+            let path = recipe.extra_path(*extra, &m, main.as_deref());
+            match extra {
+                Extra::Srt => std::fs::write(&path, speech::srt(&speech::cues(words.as_deref().unwrap_or(&[]))))?,
+                Extra::Txt => std::fs::write(&path, speech::transcript(words.as_deref().unwrap_or(&[])))?,
+                Extra::Mp3 => {
+                    let part = part_path(&path);
+                    let sound = Prepared { timeline: prep.timeline.clone(), subs: None, sound: prep.sound.clone() };
+                    let out = Output::Sound(recipe::SoundFormat::Mp3);
+                    let r = encode(&m, out, &trim, &sound, secs, &part, |f| progress(main_end + (1.0 - main_end) * f));
+                    if let Err(e) = r {
+                        std::fs::remove_file(&part).ok();
+                        return Err(e);
+                    }
+                    std::fs::rename(&part, &path)?;
+                }
+            }
+            first_side.get_or_insert(path);
+        }
+        Ok(main.or(first_side))
+    })();
+    if let Some(s) = &prep.subs {
+        std::fs::remove_file(s).ok();
+    }
+    if let Some(s) = level_script {
+        std::fs::remove_file(s).ok();
+    }
+    result?.ok_or_else(|| anyhow::anyhow!("nothing to make"))
+}
+
+/// Makes `output` into `out`: all its passes, on the best route that works.
+fn encode(
+    m: &Media,
+    output: Output,
+    trim: &Trim,
+    prep: &Prepared,
+    secs: f64,
+    out: &Path,
+    mut progress: impl FnMut(f32),
+) -> Result<()> {
+    let passlog = temp_path("pass", "log").with_extension("");
     let mut result = Ok(());
-    for route in routes_for(m, verb) {
-        let passes = verb.passes(m, trim, &passlog, route);
+    for route in routes_for(m, output, prep) {
+        let passes = recipe::passes(output, m, prep, secs, &passlog, route);
         let count = passes.len();
         let mut input = route.input_args();
         input.extend(trim.input_args(m));
-        for (i, args) in passes.iter().enumerate() {
-            let last = i + 1 == count;
-            let target: &Path = if last { out } else { Path::new(crate::platform::NULL) };
-            result = ffmpeg(&m.path, &input, args, target, length, |f| progress((i as f32 + f) / count as f32));
+        for (i, pass) in passes.iter().enumerate() {
+            let target: &Path = if i + 1 == count { out } else { Path::new(crate::platform::NULL) };
+            result = run_pass(m, &input, pass, target, secs, |f| progress((i as f32 + f) / count as f32));
             if result.is_err() {
                 break;
             }
@@ -162,10 +478,44 @@ fn encode(m: &Media, verb: Verb, trim: &Trim, out: &Path, mut progress: impl FnM
     result
 }
 
+/// One pass: its graph (if any) goes in a file, which `-/filter_complex`
+/// reads (a talk can have hundreds of pauses).
+fn run_pass(m: &Media, input: &[String], pass: &recipe::Pass, out: &Path, secs: f64, progress: impl FnMut(f32)) -> Result<()> {
+    let mut args = Vec::new();
+    let script = pass.graph.as_ref().map(|g| {
+        let path = temp_path("graph", "txt");
+        std::fs::write(&path, g).map(|_| path)
+    });
+    let script = script.transpose()?;
+    if let Some(p) = &script {
+        args.extend(["-/filter_complex".to_string(), p.to_string_lossy().into_owned()]);
+    }
+    args.extend(pass.args.iter().cloned());
+    let r = ffmpeg(&m.path, input, &args, out, secs, progress);
+    if let Some(p) = script {
+        std::fs::remove_file(p).ok();
+    }
+    r
+}
+
+/// The ways to try making `output` from `m`, best first. Anything cut or
+/// drawn on is filtered by the processor (the card's frames can't be).
+fn routes_for(m: &Media, output: Output, prep: &Prepared) -> Vec<crate::hw::Route> {
+    use crate::hw::Route;
+    if !output.uses_card(m, prep.plain()) {
+        return vec![Route::Software];
+    }
+    let mut routes = crate::hw::routes(m);
+    if !prep.plain() {
+        routes.retain(|r| *r != Route::Card);
+    }
+    routes
+}
+
 /// Sends `input` (or what `first` makes of it) to its destination.
 fn send(input: &Path, s: &Sending, tx: &async_channel::Sender<Update>) -> Result<PathBuf> {
-    let (file, share) = match s.first {
-        Some((verb, trim)) => {
+    let (file, share) = match &s.first {
+        Some(recipe) => {
             // Its own progress fills the first part, the upload the rest.
             let (inner, rx) = async_channel::unbounded();
             let made = std::thread::scope(|scope| {
@@ -174,7 +524,7 @@ fn send(input: &Path, s: &Sending, tx: &async_channel::Sender<Update>) -> Result
                         tx.send_blocking(Update::Progress(Some(0.6 * p))).ok();
                     }
                 });
-                let made = run_verb(input, verb, &trim, None, &inner);
+                let made = make(input, recipe, None, &inner);
                 drop(inner);
                 forward.join().ok();
                 made
@@ -196,109 +546,10 @@ fn send(input: &Path, s: &Sending, tx: &async_channel::Sender<Update>) -> Result
     Ok(file)
 }
 
-/// Subtitles, captions, transcripts and cutting the pauses.
-fn speech_job(m: &Media, verb: Verb, trim: &Trim, out: &Path, mut progress: impl FnMut(f32)) -> Result<()> {
-    let audio = speech::decode(m, trim)?;
-    progress(0.04);
-    match verb {
-        Verb::Tighten => {
-            let spans = speech::keep_spans(&audio, 0.6, 0.15);
-            let video = m.kind == media::Kind::Video;
-            let graph = speech::keep_filter(&spans, video, true)?;
-            // Long graphs go in a file (a talk can have hundreds of pauses).
-            let script = temp_path("tighten", "txt");
-            std::fs::write(&script, &graph)?;
-            let length = speech::kept(&spans);
-            let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_string();
-            let mut result = Ok(());
-            let encoders: Vec<Vec<String>> = if !video {
-                vec![verbs::sound_codec(&ext)]
-            } else if crate::hw::nvenc() {
-                vec![verbs::nvenc(20, crate::hw::Route::CardEncode), x264(20)]
-            } else {
-                vec![x264(20)]
-            };
-            for encoder in encoders {
-                let mut args: Vec<String> = vec!["-/filter_complex".into(), script.to_string_lossy().into_owned()];
-                if video {
-                    args.extend(["-map", "[v]", "-map", "[a]"].map(String::from));
-                    args.extend(encoder);
-                    args.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"].map(String::from));
-                } else {
-                    args.extend(["-map", "[a]"].map(String::from));
-                    args.extend(encoder);
-                }
-                if out.extension().is_some_and(|e| e == "mp3") {
-                    args.extend(["-f", "mp3"].map(String::from));
-                }
-                result = ffmpeg(&m.path, &trim.input_args(m), &args, out, length, |f| progress(0.06 + 0.94 * f));
-                if result.is_ok() || stopped() {
-                    break;
-                }
-            }
-            std::fs::remove_file(&script).ok();
-            result
-        }
-        _ => {
-            // The first time, the model comes down first (most of the wait).
-            let fetch = speech::model_dir().is_none();
-            let start = if fetch { 0.45 } else { 0.04 };
-            speech::ensure_model(|f| progress(0.04 + 0.41 * f))?;
-            let share = if verb == Verb::Captioned { 0.64 - start } else { 1.0 - start };
-            let words = speech::words(&audio, |f| progress(start + share * f))?;
-            if words.is_empty() {
-                bail!("no speech heard");
-            }
-            match verb {
-                Verb::Transcript => Ok(std::fs::write(out, speech::transcript(&words))?),
-                Verb::Subtitles => Ok(std::fs::write(out, speech::srt(&speech::cues(&words)))?),
-                _ => captioned(m, trim, &speech::cues(&words), out, |f| progress(0.64 + 0.36 * f)),
-            }
-        }
-    }
-}
-
-/// The video with its captions drawn in: clean white type with a soft dark
-/// edge, low in the picture.
-fn captioned(m: &Media, trim: &Trim, cues: &[speech::Cue], out: &Path, mut progress: impl FnMut(f32)) -> Result<()> {
-    // A plain name: the subtitles filter's path syntax is fussy.
-    let srt = temp_path("captions", "srt");
-    std::fs::write(&srt, speech::srt(cues))?;
-    let style = "FontName=Noto Sans,Bold=1,FontSize=15,PrimaryColour=&H00FFFFFF,OutlineColour=&H60000000,\
-                 BackColour=&H00000000,BorderStyle=1,Outline=1.2,Shadow=0.6,MarginV=22";
-    let vf = format!(
-        "scale='min(1920,iw)':'min(1920,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,\
-         subtitles={}:force_style='{style}'",
-        srt.display()
-    );
-    let encoders = if crate::hw::nvenc() {
-        vec![verbs::nvenc(20, crate::hw::Route::CardEncode), x264(20)]
-    } else {
-        vec![x264(20)]
-    };
-    let mut result = Ok(());
-    for encoder in encoders {
-        let mut args: Vec<String> = ["-map", "0:v:0", "-map", "0:a:0?", "-vf", &vf].map(String::from).to_vec();
-        args.extend(encoder);
-        args.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"].map(String::from));
-        result = ffmpeg(&m.path, &trim.input_args(m), &args, out, trim.length(m), &mut progress);
-        if result.is_ok() || stopped() {
-            break;
-        }
-    }
-    std::fs::remove_file(&srt).ok();
-    result
-}
-
 fn temp_path(what: &str, ext: &str) -> PathBuf {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     std::env::temp_dir().join(format!("medipulator-{what}-{}-{n}.{ext}", std::process::id()))
-}
-
-/// The ways to try making `verb` from `m`, best first.
-fn routes_for(m: &Media, verb: Verb) -> Vec<crate::hw::Route> {
-    if verb.uses_card(m) { crate::hw::routes(m) } else { vec![crate::hw::Route::Software] }
 }
 
 /// Joins videos (fitted to the first one's frame, H.264) or recordings
@@ -367,9 +618,9 @@ fn join(parts: &[(PathBuf, Trim)], tx: &async_channel::Sender<Update>) -> Result
     let encoders: Vec<Vec<String>> = if !video {
         vec![vec![]]
     } else if crate::hw::nvenc() {
-        vec![crate::verbs::nvenc(20, crate::hw::Route::CardEncode), x264(20)]
+        vec![crate::verbs::nvenc(20, crate::hw::Route::CardEncode), crate::verbs::h264(20)]
     } else {
-        vec![x264(20)]
+        vec![crate::verbs::h264(20)]
     };
     let total: f64 = media.iter().map(|(m, t)| t.length(m)).sum();
     let mut result = Ok(());
@@ -405,10 +656,6 @@ fn join(parts: &[(PathBuf, Trim)], tx: &async_channel::Sender<Update>) -> Result
     }
 }
 
-fn x264(crf: u8) -> Vec<String> {
-    ["-c:v", "libx264", "-preset", "medium", "-crf", &crf.to_string(), "-pix_fmt", "yuv420p"].map(str::to_owned).to_vec()
-}
-
 fn part_path(out: &Path) -> PathBuf {
     let stem = out.file_stem().unwrap_or_default().to_string_lossy();
     let ext = out.extension().unwrap_or_default().to_string_lossy();
@@ -436,7 +683,12 @@ pub fn ffmpeg(
 }
 
 /// Runs an ffmpeg that was given `-progress pipe:1`, reporting 0..1.
-fn run_with_progress(mut cmd: Command, length: f64, mut progress: impl FnMut(f32)) -> Result<()> {
+fn run_with_progress(cmd: Command, length: f64, progress: impl FnMut(f32)) -> Result<()> {
+    run_reading(cmd, length, progress).map(|_| ())
+}
+
+/// The same, giving back what ffmpeg said on stderr.
+fn run_reading(mut cmd: Command, length: f64, mut progress: impl FnMut(f32)) -> Result<String> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -471,7 +723,7 @@ fn run_with_progress(mut cmd: Command, length: f64, mut progress: impl FnMut(f32
         let last = errors.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("ffmpeg failed");
         bail!("{last}");
     }
-    Ok(())
+    Ok(errors)
 }
 
 pub fn nautilus_scripts_dir() -> PathBuf {
@@ -479,14 +731,19 @@ pub fn nautilus_scripts_dir() -> PathBuf {
     data.join("nautilus/scripts")
 }
 
-/// A few seconds encoded exactly as `verb` would, from `at`: for guessing
-/// the result's size and for comparing quality. The caller removes it.
+/// A few seconds made exactly as the recipe would make them: for guessing
+/// the result's size and for comparing quality. Removed when dropped.
 pub struct Sample {
     pub path: PathBuf,
-    /// Seconds into the original where it starts.
+    /// Seconds into the original where its stretch of source starts.
     pub at: f64,
+    /// How long the sample itself is.
     pub secs: f64,
     pub bytes: u64,
+    /// How the sample's time maps onto its stretch of source.
+    window: Timeline,
+    /// How long the whole result will be.
+    full: f64,
 }
 
 impl Drop for Sample {
@@ -495,46 +752,69 @@ impl Drop for Sample {
     }
 }
 
-pub const SAMPLE_SECS: f64 = 3.0;
-
-/// Encodes a sample from the middle of `trim` (or from `at`, if given).
-pub fn sample(m: &Media, verb: Verb, trim: &Trim, at: Option<f64>) -> Result<Sample> {
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("medipulator-sample-{}-{n}.mp4", std::process::id()));
-    let length = trim.length(m);
-    let secs = SAMPLE_SECS.min(length);
-    let at = at.unwrap_or(trim.start + (length - secs) / 2.0).clamp(0.0, (m.duration - secs).max(0.0));
-    // The sample's own bitrate plan must be the whole file's (a 3 s clip
-    // "under 25 MB" would get an absurd bitrate), so plan for the whole
-    // trim and only encode a slice of it.
-    let window = Trim { start: at, end: Some(at + secs) };
-    let passlog = std::env::temp_dir().join(format!("medipulator-sample-{}-{n}", std::process::id()));
-    let mut result = Ok(());
-    for route in routes_for(m, verb) {
-        let passes = verb.passes(m, trim, &passlog, route);
-        let count = passes.len();
-        let mut input = route.input_args();
-        input.extend(window.input_args(m));
-        result = passes.iter().enumerate().try_for_each(|(i, args)| {
-            let target: &Path = if i + 1 == count { &path } else { Path::new(crate::platform::NULL) };
-            ffmpeg(&m.path, &input, args, target, secs, |_| {})
-        });
-        if result.is_ok() || stopped() {
-            break;
-        }
-    }
-    result?;
-    for ext in ["-0.log", "-0.log.mbtree"] {
-        std::fs::remove_file(format!("{}{ext}", passlog.display())).ok();
-    }
-    let bytes = std::fs::metadata(&path).map(|md| md.len()).unwrap_or(0);
-    Ok(Sample { path, at, secs, bytes })
-}
-
 impl Sample {
     /// The whole result's size, guessed from this slice.
-    pub fn estimate(&self, m: &Media, trim: &Trim) -> u64 {
-        (self.bytes as f64 / self.secs.max(0.1) * trim.length(m)) as u64
+    pub fn estimate(&self) -> u64 {
+        (self.bytes as f64 / self.secs.max(0.1) * self.full) as u64
     }
+
+    /// A moment in the sample → the same moment in the original.
+    pub fn source_time(&self, t: f64) -> f64 {
+        self.at + self.window.unmap(t)
+    }
+}
+
+pub const SAMPLE_SECS: f64 = 3.0;
+
+/// A size guess for a recipe, and the sample it came from (if it took one).
+pub struct Weighed {
+    pub bytes: u64,
+    pub sample: Option<Sample>,
+}
+
+/// Guesses the size of what `recipe` makes of `m`, running the whole recipe
+/// (its analyses too) on a slice from the middle of the result. The speech
+/// model isn't fetched for a guess: without it, captions are left out of the
+/// sample (they cost few bytes).
+pub fn weigh(m: &Media, recipe: &Recipe) -> Result<Weighed> {
+    let output = recipe.output_for(m).ok_or_else(|| anyhow::anyhow!("nothing to weigh"))?;
+    let trim = recipe.trim;
+    let actions = recipe.active(m);
+    let want_spans = actions.contains(&Action::Tighten);
+    let captions = actions.contains(&Action::Captions) && speech::model_dir().is_some();
+    let (spans, words) = analyse(m, &trim, want_spans, captions, |_| {})?;
+    let source = trim.length(m);
+    let (whole, _) = prepare(spans.as_ref(), None, false, None)?;
+    let full = whole.timeline.length(source);
+    if !output.samples(whole.plain() && !captions, m) {
+        let bytes = output.quick_estimate(m, full, whole.plain()).unwrap_or(0);
+        return Ok(Weighed { bytes, sample: None });
+    }
+    // A stretch of source that makes about SAMPLE_SECS of result, around
+    // the result's middle.
+    let kept = (full / source.max(0.001)).clamp(0.05, 1.0);
+    let len = (SAMPLE_SECS / kept).min(source);
+    let middle = whole.timeline.unmap(full / 2.0);
+    let from = (middle - len / 2.0).clamp(0.0, (source - len).max(0.0));
+    let (mut prep, _) = prepare(spans.as_ref(), words.as_ref(), captions, Some((from, len)))?;
+    // (Level voices costs a whole listen and hardly changes the size: the
+    // sample leaves it out, but is normalised as it would be.)
+    prep.sound = sound_chain(m, recipe, &actions, Vec::new());
+    if actions.contains(&Action::Normalise) || actions.contains(&Action::LevelVoices) {
+        prep.sound.extend(crate::sound::normalise_filters(crate::sound::target_lufs(Some(output)), None));
+    }
+    let secs = prep.timeline.length(len);
+    let path = temp_path("sample", output.extension());
+    let window = Trim { start: trim.start + from, end: Some(trim.start + from + len) };
+    let r = encode(m, output, &window, &prep, full, &path, |_| {});
+    if let Some(s) = &prep.subs {
+        std::fs::remove_file(s).ok();
+    }
+    if let Err(e) = r {
+        std::fs::remove_file(&path).ok();
+        return Err(e);
+    }
+    let bytes = std::fs::metadata(&path).map(|md| md.len()).unwrap_or(0);
+    let sample = Sample { path, at: window.start, secs, bytes, window: prep.timeline, full };
+    Ok(Weighed { bytes: sample.estimate(), sample: Some(sample) })
 }

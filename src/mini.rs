@@ -8,7 +8,7 @@ use std::time::Instant;
 use gpui::{Context, Entity, Hsla, MouseButton, Render, Window, canvas, div, hsla, prelude::*, px};
 
 use crate::batch::{Batch, State};
-use crate::job::Action;
+use crate::job::Job;
 use crate::paint::{self, Look, ease};
 
 pub const SIZE: (f32, f32) = (230.0, 250.0);
@@ -17,7 +17,7 @@ const RADIUS: f32 = 64.0;
 pub struct Mini {
     batch: Entity<Batch>,
     paths: Vec<PathBuf>,
-    action: Action,
+    action: Job,
     started: Instant,
     last: Instant,
     flow: f32,
@@ -27,7 +27,7 @@ pub struct Mini {
 }
 
 impl Mini {
-    pub fn new(paths: Vec<PathBuf>, action: Action, cx: &mut Context<Self>) -> Self {
+    pub fn new(paths: Vec<PathBuf>, action: Job, cx: &mut Context<Self>) -> Self {
         let batch = cx.new(|_| Batch::default());
         batch.update(cx, |b, cx| {
             for p in &paths {
@@ -130,6 +130,7 @@ impl Render for Mini {
             opacity: 1.0 - pop,
             flow: self.flow,
             t,
+            marks: None,
         };
         let cache = self.cache.clone();
         let (w, _) = SIZE;

@@ -1,31 +1,36 @@
 //! The studio. Empty, it's only the bubble, floating with no window round
 //! it: click it to choose files, drag it to move it, or drop files on it.
-//! Given files, it blooms into a dark panel: what it can make *for* (left)
-//! and *into* (right), a filmstrip to trim on, and the jobs below. Choose
-//! something, then press the bubble (or Start) to make it; Compare shows
-//! the original and the result side by side before you commit.
+//! Given files, it blooms into a dark panel: a recipe to put together, *as*
+//! (left: what it becomes, and side files "also") and *with* (right: changes
+//! to the content, as toggles), a sentence under the bubble saying what will
+//! happen, a filmstrip to trim on, and the jobs below. Press the bubble (or
+//! Start) to make it; Compare shows the original and the result side by side.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, Context, Entity, ExternalPaths, FocusHandle, Hsla, ImageSource, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, DispatchPhase, PathPromptOptions, Pixels, Point, Render, RenderImage, SharedString,
-    Window, canvas, div, hsla, img, prelude::*, px, size,
+    Bounds, Window, canvas, div, hsla, img, point, prelude::*, px, size,
 };
 
 use crate::batch::{Batch, State};
 use crate::frames::{self, Picture, View};
 use crate::dest::{self, Destination, Details};
 use crate::field::{Field, Outcome};
-use crate::job::{self, Action, Sample, Sending};
+use crate::job::{self, Job, Sample, Sending};
 use crate::media::{self, Kind, Media};
 use crate::paint::{self, Look, ease};
 use crate::player::{self, Player, Proxy};
 use crate::wave::Envelope;
-use crate::verbs::{self, Trim, Verb};
+use crate::recipe::{self, Action, Extra, Output, Recipe, SoundFormat};
+use crate::spring::{self, FOLD, GENTLE, SNAPPY, Spring, Spring2, WOBBLY};
+use crate::sound::{self, EQ_FREQS, EQ_RANGE};
+use crate::verbs::Trim;
 
 /// The window when it's only the bubble.
 pub const COMPACT: (f32, f32) = (340.0, 340.0);
@@ -59,17 +64,85 @@ struct Loaded {
     trim: Trim,
 }
 
-/// A sample encode for the chosen verb: its size guess, and the clip itself
-/// for comparing.
-/// What a column holds, top to bottom.
-enum Entry {
-    Act(Action, usize, Option<u64>),
-    /// A small heading between groups.
-    Heading(&'static str),
-    /// A place to send to (index into `dests`).
+/// What the pointer is over, for its hint under the sentence.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hover {
+    Output(Output),
+    Action(Action),
+    Extra(Extra),
     Place(usize),
-    /// "+": a new place.
     AddPlace,
+    /// The "more" droplet of column 0 (as) or 1 (with).
+    More(usize),
+}
+
+/// The droplets' rhythm: each one line, 36 px tall, 8 px apart.
+const SLOT_H: f32 = 36.0;
+const SLOT_STEP: f32 = 44.0;
+const SLOT_W: f32 = 228.0;
+/// A column shows about this many; the rest wait behind "more".
+const SHOWN: usize = 6;
+
+/// A droplet's own motion: where it is, how visible, how big.
+struct DropAnim {
+    pos: Spring2,
+    alpha: Spring,
+    scale: Spring,
+    /// Whether it has been sent out to its slot (false: back in the bubble).
+    out: bool,
+    /// The frame it was last drawn in (gone ones are forgotten).
+    seen: u64,
+}
+
+/// How far apart the droplets set off (and come back), in order.
+const STAGGER: Duration = Duration::from_millis(35);
+
+/// A size guess for a droplet.
+#[derive(Clone, Copy, PartialEq)]
+enum Guess {
+    Bytes(u64),
+    Weighing,
+    Unknown,
+}
+
+/// What was used lately, so it stays in view (newest first).
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Recent {
+    outputs: Vec<String>,
+    actions: Vec<String>,
+}
+
+impl Recent {
+    fn path() -> PathBuf {
+        crate::platform::config_dir().join("recent.json")
+    }
+
+    fn load() -> Self {
+        std::fs::read(Self::path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    fn used(&mut self, r: &Recipe) {
+        let bump = |list: &mut Vec<String>, id: &str| {
+            list.retain(|x| x != id);
+            list.insert(0, id.to_string());
+            list.truncate(8);
+        };
+        if let Some(o) = r.output {
+            // The slot, not the format: "mp3" and "wav" are the same droplet.
+            bump(&mut self.outputs, if matches!(o, Output::Sound(_)) { "sound" } else { o.id() });
+        }
+        for a in &r.actions {
+            bump(&mut self.actions, a.id());
+        }
+        if let Ok(json) = serde_json::to_vec_pretty(self) {
+            std::fs::create_dir_all(crate::platform::config_dir()).ok();
+            std::fs::write(Self::path(), json).ok();
+        }
+    }
+
+    fn rank(list: &[String], id: &str) -> Option<usize> {
+        list.iter().position(|x| x == id)
+    }
 }
 
 /// A card over the panel.
@@ -113,15 +186,17 @@ struct Naming {
     fresh: bool,
 }
 
+/// A recipe weighed on the first file it fits: its size guess, and the
+/// sample (for comparing) if it took one.
 struct Preview {
     /// The file it was made from (the files may have changed since).
     path: PathBuf,
     trim: Trim,
-    result: Option<Result<(u64, Arc<Sample>), String>>,
+    result: Option<Result<(u64, Option<Arc<Sample>>), String>>,
 }
 
 struct Compare {
-    verb: Verb,
+    key: recipe::Key,
     view: View,
     before: Option<Arc<RenderImage>>,
     after: Option<Arc<RenderImage>>,
@@ -161,9 +236,10 @@ pub struct Studio {
     // --- what's chosen ---
     /// The file being worked on (its timeline, its theatre).
     focus: usize,
-    selected: Option<Verb>,
+    /// What to make (its own cut is unused: each file has its own).
+    recipe: Recipe,
     trim: Trim,
-    previews: HashMap<Verb, Preview>,
+    previews: HashMap<recipe::Key, Preview>,
     compare: Option<Compare>,
 
     // --- the file's pictures ---
@@ -173,17 +249,39 @@ pub struct Studio {
     strip: Vec<Option<Arc<RenderImage>>>,
     strip_for: Option<PathBuf>,
     dragging: Option<Handle>,
+    /// What the player does to the sound right now (the sound actions).
+    live: Arc<sound::Live>,
+    /// The EQ point being dragged, and the one under the pointer.
+    eq_drag: Option<usize>,
+    eq_hover: Option<usize>,
+    /// Over a video in the theatre: the sound panel is open (S).
+    sound_open: bool,
+    /// Level voices' plan being worked out, for this file and cut.
+    level_busy: Option<(PathBuf, Trim)>,
+    /// The meter, left and right (0..1 on its −48..0 dB scale): the level
+    /// now, and the held peak with when it was set.
+    vu: [f32; 2],
+    vu_hold: [(f32, Instant); 2],
+    /// When what's heard last went over −1.5 dB (the bubble's rim flashes),
+    /// and where in the file each over was (marked on the waveform), for
+    /// the sound actions as they were then.
+    over_at: Option<Instant>,
+    overs: Vec<f64>,
+    overs_for: sound::Fx,
+    /// Where the recording itself clips (from its analysis), per analysis.
+    clips: Option<(usize, Arc<Vec<f64>>)>,
 
     // --- animation ---
     started: Instant,
     last: Instant,
     flow: f32,
     activity: f32,
-    swell: f32,
+    /// Files dragged over: the bubble swells (WOBBLY).
+    swell: Spring,
     fill: f32,
     hue: f32,
     /// 0: only the bubble; 1: the panel fully open.
-    reveal: f32,
+    reveal: Spring,
     thumb_alpha: f32,
     /// The window size last asked for.
     window_size: (f32, f32),
@@ -191,12 +289,58 @@ pub struct Studio {
     viewport: (f32, f32),
     /// 0..1: something is being worked out with no telling how long.
     waiting_k: f32,
-    /// A name the user gave the result: (for this verb, of this file, name).
-    custom_name: Option<(Verb, PathBuf, String)>,
+    /// A name the user gave the result: (for this recipe, of this file, name).
+    custom_name: Option<(recipe::Key, PathBuf, String)>,
     /// The name being typed, if the name field is open.
     naming: Option<Naming>,
     finished_at: Option<Instant>,
-    hovered: Option<usize>,
+    hovered: Option<Hover>,
+    /// When the pointer came to rest on `hovered` (an output is weighed once
+    /// it has rested a moment).
+    hovered_at: Instant,
+    /// A column's "more" opened: [as, with].
+    more: [bool; 2],
+    recent: Recent,
+    /// The bubble's size: follows the result's, and shrinks for compare.
+    bubble_scale: Spring,
+    /// How far the bubble has floated up (px) for compare or a card.
+    bubble_lift: Spring,
+    /// Each droplet's motion, by id.
+    drops: RefCell<HashMap<String, DropAnim>>,
+    /// Where droplets come out of (and go back into): the bubble's middle.
+    drop_origin: Cell<(f32, f32)>,
+    /// Whether the droplets are meant to be out, and since when (the
+    /// stagger counts from then).
+    drops_open: bool,
+    drops_changed: Instant,
+    /// Some droplet was still moving last frame.
+    drops_moving: Cell<bool>,
+    frame: u64,
+    /// This frame's step, in seconds.
+    dt: f32,
+    /// The timeline's ends and playhead as drawn (seconds): exact while
+    /// dragged, then carried on by the release's speed and settled.
+    drawn: [Spring; 3],
+    /// The dragged thing's speed (seconds of timeline per second), and when
+    /// it last moved.
+    drag_v: f32,
+    drag_moved_at: Instant,
+    /// Time for the ambient motion (stands still with reduced motion when
+    /// nothing's happening).
+    clock: f32,
+    /// A throttled (~30 fps) redraw is on its way.
+    tick_pending: bool,
+    /// The throttled redraw's wait (ms), tuned so frame to frame is ~33 ms
+    /// whatever drawing a frame costs; and when the last one began.
+    tick_ms: f32,
+    tick_at: Instant,
+    /// Slow eased values still on their way somewhere.
+    ambient_moving: bool,
+    /// Each side file's satellite, budding off the rim (0..1).
+    sat_k: [f32; 3],
+    sat_caches: Vec<paint::Cache>,
+    /// The last wheel step on "Just the sound" (one step per notch).
+    wheel_at: Instant,
     bubble_hovered: bool,
     /// Where a press on the bubble began (a drag moves the window; a click
     /// acts).
@@ -209,7 +353,7 @@ pub struct Studio {
 
     // --- the theatre: the video filling the window, for finding the cut ---
     theatre: bool,
-    theatre_k: f32,
+    theatre_k: Spring,
     playhead: f64,
     player: Option<Player>,
     shown: Option<Shown>,
@@ -250,7 +394,7 @@ impl Studio {
             card: None,
             focus_handle: focus,
             focus: 0,
-            selected: None,
+            recipe: Recipe::default(),
             trim: Trim::default(),
             previews: HashMap::new(),
             compare: None,
@@ -259,14 +403,25 @@ impl Studio {
             strip: Vec::new(),
             strip_for: None,
             dragging: None,
+            live: Default::default(),
+            eq_drag: None,
+            eq_hover: None,
+            sound_open: false,
+            level_busy: None,
+            vu: [0.0; 2],
+            vu_hold: [(0.0, Instant::now()); 2],
+            over_at: None,
+            overs: Vec::new(),
+            overs_for: Default::default(),
+            clips: None,
             started: Instant::now(),
             last: Instant::now(),
             flow: 0.0,
             activity: 0.0,
-            swell: 0.0,
+            swell: Spring::new(0.0),
             fill: 0.0,
             hue: 0.6,
-            reveal: 0.0,
+            reveal: Spring::new(0.0),
             thumb_alpha: 0.0,
             window_size: (f32::from(size.width), f32::from(size.height)),
             viewport: (f32::from(size.width), f32::from(size.height)),
@@ -275,6 +430,29 @@ impl Studio {
             naming: None,
             finished_at: None,
             hovered: None,
+            hovered_at: Instant::now(),
+            more: [false; 2],
+            recent: Recent::load(),
+            bubble_scale: Spring::new(1.0),
+            bubble_lift: Spring::px(0.0),
+            drops: Default::default(),
+            drop_origin: Cell::new((0.0, 0.0)),
+            drops_open: false,
+            drops_changed: Instant::now(),
+            drops_moving: Cell::new(false),
+            frame: 0,
+            dt: 0.0,
+            drawn: [Spring::secs(0.0); 3],
+            drag_v: 0.0,
+            drag_moved_at: Instant::now(),
+            clock: 0.0,
+            tick_pending: false,
+            tick_ms: 25.0,
+            tick_at: Instant::now(),
+            ambient_moving: false,
+            sat_k: [0.0; 3],
+            sat_caches: vec![Default::default(), Default::default(), Default::default()],
+            wheel_at: Instant::now(),
             bubble_hovered: false,
             press: None,
             press_shift: false,
@@ -282,7 +460,7 @@ impl Studio {
             task_caches: Vec::new(),
             cleared_upto: 0,
             theatre: false,
-            theatre_k: 0.0,
+            theatre_k: Spring::new(0.0),
             playhead: 0.0,
             player: None,
             shown: None,
@@ -330,10 +508,10 @@ impl Studio {
     /// After files arrive, are probed, or go: refreshes what depends on them.
     fn on_files_changed(&mut self, cx: &mut Context<Self>) {
         self.previews.clear();
-        if let Some(v) = self.selected
-            && !self.media().any(|m| v.fits(m))
+        if let Some(o) = self.recipe.output
+            && !self.output_applies(o)
         {
-            self.selected = None;
+            self.recipe.output = None;
         }
         // Trimming is for one video (or recording) at a time.
         let single = self.single_timed().map(|m| m.path.clone());
@@ -344,6 +522,11 @@ impl Studio {
             self.leave_theatre();
             self.shown = None;
             self.playhead = 0.0;
+            // Another file's timeline: its handles are simply there.
+            let (start, end) = self.cut();
+            for (s, v) in self.drawn.iter_mut().zip([start, end, 0.0]) {
+                s.snap(v as f32);
+            }
             if let Some(p) = self.proxy.take() {
                 p.stop();
             }
@@ -378,9 +561,7 @@ impl Studio {
                 .detach();
             }
         }
-        if let Some(v) = self.selected {
-            self.ensure_preview(v, cx);
-        }
+        self.ensure_preview(self.recipe.key(), cx);
         cx.notify();
     }
 
@@ -486,14 +667,13 @@ impl Studio {
     }
 
     /// Join: two or more videos, or two or more recordings, in order.
-    fn join_entry(&self) -> Option<(Action, usize, Option<u64>)> {
+    fn join_parts(&self) -> Option<Vec<(PathBuf, Trim)>> {
         let timed: Vec<&Media> = self.media().filter(|m| m.duration > 0.0).collect();
         let kind = timed.first()?.kind;
         if timed.len() < 2 || timed.len() != self.files.len() || timed.iter().any(|m| m.kind != kind) {
             return None;
         }
-        let parts = timed.iter().map(|m| (m.path.clone(), self.trim_for(m))).collect::<Vec<_>>();
-        Some((Action::Join(parts), timed.len(), None))
+        Some(timed.iter().map(|m| (m.path.clone(), self.trim_for(m))).collect())
     }
 
     /// Empties the bubble: forgets the files and clears the list of jobs.
@@ -502,7 +682,7 @@ impl Studio {
         self.files.clear();
         self.focus = 0;
         self.hovered = None;
-        self.selected = None;
+        self.recipe = Recipe::default();
         self.compare = None;
         let batch = self.batch.read(cx);
         self.cleared_upto = batch.tasks.iter().position(|t| !t.finished()).unwrap_or(batch.tasks.len());
@@ -528,76 +708,188 @@ impl Studio {
 
     // -------------------------------------------------------------- choosing
 
-    /// The droplets: (action, how many files it applies to, size guess).
-    fn presets(&self) -> Vec<(Action, usize, Option<u64>)> {
-        verbs::PRESETS.into_iter().filter_map(|v| self.verb_entry(v)).collect()
+    /// The recipe for one file: what's chosen, with that file's cut.
+    fn recipe_for(&self, m: &Media) -> Recipe {
+        self.recipe.clone().with_trim(self.trim_for(m))
     }
 
-    fn conversions(&self) -> Vec<(Action, usize, Option<u64>)> {
-        let mut out: Vec<_> = self.join_entry().into_iter().collect();
-        out.extend(verbs::CONVERSIONS.into_iter().filter_map(|v| self.verb_entry(v)));
-        // Words and pauses. (The ones that listen fetch the speech model
-        // the first time.)
-        out.extend(verbs::SPEECH.into_iter().filter_map(|v| self.verb_entry(v)));
-        out
+    /// The chosen recipe, but making `o`.
+    fn with_output(&self, o: Output) -> Recipe {
+        Recipe { output: Some(o), ..self.recipe.clone() }
     }
 
-    fn verb_entry(&self, verb: Verb) -> Option<(Action, usize, Option<u64>)> {
-        let fitting: Vec<&Media> = self.media().filter(|m| verb.fits(m)).collect();
-        if fitting.is_empty() {
-            return None;
+    /// Whether `o` can be made from what's here (Join: from all of it).
+    fn output_applies(&self, o: Output) -> bool {
+        if o == Output::Join {
+            return self.join_parts().is_some();
         }
-        let quick = fitting.iter().map(|m| verb.quick_estimate(m, &self.trim_for(m))).sum::<Option<u64>>();
-        let estimate = quick.or_else(|| match &self.previews.get(&verb)?.result {
-            Some(Ok((bytes, _))) => Some(*bytes),
-            _ => None,
-        });
-        Some((Action::Verb(verb, self.trim), fitting.len(), estimate))
+        self.media().any(|m| o.fits(m))
     }
 
-    fn select(&mut self, verb: Verb, cx: &mut Context<Self>) {
-        if self.selected == Some(verb) {
+    /// How many of the files `o` would be made from.
+    fn fitting(&self, o: Output) -> usize {
+        if o == Output::Join {
+            return self.join_parts().map_or(0, |p| p.len());
+        }
+        self.media().filter(|m| o.fits(m)).count()
+    }
+
+    /// Something can be started: an output, or side files on their own.
+    fn runnable(&self) -> bool {
+        match self.recipe.output {
+            Some(o) => self.output_applies(o),
+            None => self.media().any(|m| self.recipe.fits(m)),
+        }
+    }
+
+    /// The size `recipe` would make, summed over the files it fits: worked
+    /// out at once where that's cheap, else from its weighed sample.
+    fn guess(&self, recipe: &Recipe) -> Guess {
+        let Some(o) = recipe.output else { return Guess::Unknown };
+        if o == Output::Join {
+            return Guess::Unknown;
+        }
+        let quick: Option<u64> = self
+            .media()
+            .filter(|m| o.fits(m))
+            .map(|m| {
+                let r = recipe.clone().with_trim(self.trim_for(m));
+                let active = r.active(m);
+                let trim = r.trim;
+                // Cutting pauses: the result's length, if they're known.
+                let secs = if active.contains(&Action::Tighten) {
+                    let spans = job::known_spans(m, &trim)?;
+                    recipe::Timeline { spans: Some(spans.to_vec()), speed: 1.0 }.length(trim.length(m))
+                } else {
+                    trim.length(m)
+                };
+                o.quick_estimate(m, secs, active.is_empty())
+            })
+            .sum();
+        if let Some(bytes) = quick {
+            return Guess::Bytes(bytes);
+        }
+        match self.previews.get(&recipe.key()).map(|p| &p.result) {
+            Some(Some(Ok((bytes, _)))) => Guess::Bytes(*bytes),
+            Some(None) => Guess::Weighing,
+            _ => Guess::Unknown,
+        }
+    }
+
+    /// Chooses what it becomes (again: start).
+    fn select(&mut self, o: Output, cx: &mut Context<Self>) {
+        let same = match (self.recipe.output, o) {
+            (Some(Output::Sound(_)), Output::Sound(_)) => true,
+            (a, b) => a == Some(b),
+        };
+        if same {
             self.start(cx);
             return;
         }
-        self.selected = Some(verb);
-        self.ensure_preview(verb, cx);
+        // The sound keeps the format last chosen for it.
+        let o = match (o, self.recipe.output) {
+            (Output::Sound(_), _) => Output::Sound(self.sound_format()),
+            _ => o,
+        };
+        self.recipe.output = Some(o);
+        self.naming = None;
+        self.ensure_preview(self.recipe.key(), cx);
         if self.compare.is_some() {
             self.open_compare(cx);
         }
         cx.notify();
     }
 
-    /// Starts a sample encode for `verb`, if it's a video preset (for the
-    /// size guess and for comparing).
-    fn ensure_preview(&mut self, verb: Verb, cx: &mut Context<Self>) {
-        if verb.plan().is_none() {
+    /// The sound format shown in "Just the sound".
+    fn sound_format(&self) -> SoundFormat {
+        match self.recipe.output {
+            Some(Output::Sound(f)) => f,
+            _ => self.media().find_map(|m| SoundFormat::of(&m.path)).unwrap_or(SoundFormat::Mp3),
+        }
+    }
+
+    /// Steps "Just the sound"'s format (and chooses it).
+    fn cycle_sound(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let f = self.sound_format();
+        let f = if matches!(self.recipe.output, Some(Output::Sound(_))) {
+            if forward { f.next() } else { f.prev() }
+        } else {
+            f
+        };
+        self.recipe.output = Some(Output::Sound(f));
+        self.ensure_preview(self.recipe.key(), cx);
+        cx.notify();
+    }
+
+    /// Turns an action on or off. One that can't be done with the chosen
+    /// output can only be turned off.
+    fn toggle_action(&mut self, a: Action, cx: &mut Context<Self>) {
+        if !self.recipe.actions.remove(&a) {
+            if a.conflict(self.recipe.output).is_some() {
+                return;
+            }
+            self.recipe.actions.insert(a);
+            // Nothing chosen to make yet: the file's own kind, shown.
+            if self.recipe.output.is_none() {
+                let outs: Vec<Option<Output>> = self.media().map(|m| self.recipe.output_for(m)).collect();
+                if let Some(first) = outs.first()
+                    && outs.iter().all(|o| o == first)
+                {
+                    self.recipe.output = *first;
+                }
+            }
+        }
+        self.naming = None;
+        self.ensure_preview(self.recipe.key(), cx);
+        if self.compare.is_some() {
+            self.open_compare(cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_extra(&mut self, e: Extra, cx: &mut Context<Self>) {
+        if !self.recipe.extras.remove(&e) {
+            if e.conflict(self.recipe.output).is_some() {
+                return;
+            }
+            self.recipe.extras.insert(e);
+        }
+        cx.notify();
+    }
+
+    /// Weighs a recipe on the first file it fits (its size guess, and a
+    /// sample for comparing). The analyses it needs run too.
+    fn ensure_preview(&mut self, key: recipe::Key, cx: &mut Context<Self>) {
+        let Some(o) = key.output else { return };
+        if o == Output::Join {
             return;
         }
-        let Some(first) = self.media().find(|m| verb.fits(m)).cloned() else { return };
+        let recipe = Recipe { output: key.output, actions: key.actions.clone(), ..self.recipe.clone() };
+        let Some(first) = self.media().find(|m| o.fits(m)).cloned() else { return };
         let trim = self.trim_for(&first);
-        if self.previews.get(&verb).is_some_and(|p| p.trim == trim && p.path == first.path) {
+        if self.previews.get(&key).is_some_and(|p| p.trim == trim && p.path == first.path) {
             return;
         }
-        // With several files, the first one's sample stands for them all,
+        // With several files, the first one's guess stands for them all,
         // scaled by their total length.
-        let total: f64 = self.media().filter(|m| verb.fits(m)).map(|m| self.trim_for(m).length(m)).sum();
+        let total: f64 = self.media().filter(|m| o.fits(m)).map(|m| self.trim_for(m).length(m)).sum();
         let path = first.path.clone();
-        self.previews.insert(verb, Preview { path: path.clone(), trim, result: None });
+        self.previews.insert(key.clone(), Preview { path: path.clone(), trim, result: None });
+        let recipe = recipe.with_trim(trim);
         cx.spawn(async move |this, cx| {
             let m = first.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let sample = job::sample(&m, verb, &trim, None).map_err(|e| format!("{e:#}"))?;
+                    let w = job::weigh(&m, &recipe).map_err(|e| format!("{e:#}"))?;
                     let one = trim.length(&m).max(0.1);
-                    let bytes = (sample.estimate(&m, &trim) as f64 * total / one) as u64;
-                    Ok((bytes, Arc::new(sample)))
+                    let bytes = (w.bytes as f64 * total / one) as u64;
+                    Ok((bytes, w.sample.map(Arc::new)))
                 })
                 .await;
             this.update(cx, |s, cx| {
                 // Only if it's still for this file and this cut.
-                if let Some(p) = s.previews.get_mut(&verb)
+                if let Some(p) = s.previews.get_mut(&key)
                     && p.trim == trim
                     && p.path == path
                 {
@@ -612,62 +904,74 @@ impl Studio {
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
-        if let Some(verb) = self.selected {
-            self.run(Action::Verb(verb, self.trim), cx);
-            self.compare = None;
+        if !self.runnable() {
+            return;
         }
+        let job = match self.recipe.output {
+            Some(Output::Join) => match self.join_parts() {
+                Some(parts) => Job::Join(parts),
+                None => return,
+            },
+            _ => Job::Make(self.recipe.clone()),
+        };
+        self.recent.used(&self.recipe);
+        self.run(job, cx);
+        self.compare = None;
     }
 
-    fn run(&mut self, action: Action, cx: &mut Context<Self>) {
+    fn run(&mut self, job: Job, cx: &mut Context<Self>) {
         // A name being typed counts, Enter or not.
         if let Some(n) = self.naming.take()
-            && let Some((verb, input, _)) = self.naming_target()
+            && let Some((key, input, _)) = self.naming_target()
         {
             let text = n.text.trim().to_string();
-            self.custom_name = (!text.is_empty()).then_some((verb, input, text));
+            self.custom_name = (!text.is_empty()).then_some((key, input, text));
         }
-        let jobs: Vec<(PathBuf, Action)> = match &action {
-            Action::Verb(v, _) => self
+        let jobs: Vec<(PathBuf, Job)> = match &job {
+            Job::Make(r) => self
                 .media()
-                .filter(|m| v.fits(m))
-                .map(|m| (m.path.clone(), Action::Verb(*v, self.trim_for(m))))
+                .filter(|m| r.fits(m))
+                .map(|m| (m.path.clone(), Job::Make(r.clone().with_trim(self.trim_for(m)))))
                 .collect(),
-            Action::Send(_) => Vec::new(),
-            Action::Join(parts) => parts.first().map(|(p, _)| (p.clone(), action.clone())).into_iter().collect(),
+            Job::Send(_) => Vec::new(),
+            Job::Join(parts) => parts.first().map(|(p, _)| (p.clone(), job.clone())).into_iter().collect(),
         };
         let single = jobs.len() == 1;
         let names: Vec<Option<String>> = jobs
             .iter()
-            .map(|(input, action)| match action {
-                Action::Verb(v, _) if single => self.name_for(*v, input),
+            .map(|(input, job)| match job {
+                Job::Make(r) if single => self.name_for(&r.key(), input),
                 _ => None,
             })
             .collect();
         self.naming = None;
         self.batch.update(cx, |b, cx| {
-            for ((input, action), name) in jobs.into_iter().zip(names) {
-                b.add_named(input, action, name, cx);
+            for ((input, job), name) in jobs.into_iter().zip(names) {
+                b.add_named(input, job, name, cx);
             }
         });
     }
 
-    /// The name the user gave `verb`'s result from `input`, if they did.
-    fn name_for(&self, verb: Verb, input: &std::path::Path) -> Option<String> {
-        self.custom_name.as_ref().filter(|(v, p, _)| *v == verb && p == input).map(|(_, _, n)| n.clone())
+    /// The name the user gave this recipe's result from `input`, if they did.
+    fn name_for(&self, key: &recipe::Key, input: &std::path::Path) -> Option<String> {
+        self.custom_name.as_ref().filter(|(k, p, _)| k == key && p == input).map(|(_, _, n)| n.clone())
     }
 
-    /// When one file is going through the chosen verb: it, and where the
-    /// result will go.
-    fn naming_target(&self) -> Option<(Verb, PathBuf, PathBuf)> {
-        let verb = self.selected?;
-        let mut fitting = self.media().filter(|m| verb.fits(m));
+    /// When one file is being made into something: the recipe, the file,
+    /// and where the result will go.
+    fn naming_target(&self) -> Option<(recipe::Key, PathBuf, PathBuf)> {
+        if self.recipe.output.is_none() || self.recipe.output == Some(Output::Join) {
+            return None;
+        }
+        let mut fitting = self.media().filter(|m| self.recipe.fits(m));
         let m = fitting.next()?;
         if fitting.next().is_some() {
             return None;
         }
-        let name = self.name_for(verb, &m.path);
-        let out = verb.output_named(&m.path, &self.trim_for(m), name.as_deref());
-        Some((verb, m.path.clone(), out))
+        let key = self.recipe.key();
+        let name = self.name_for(&key, &m.path);
+        let out = self.recipe_for(m).output_path(m, name.as_deref())?;
+        Some((key, m.path.clone(), out))
     }
 
     fn open_naming(&mut self, cx: &mut Context<Self>) {
@@ -694,8 +998,8 @@ impl Studio {
             "escape" => self.naming = None,
             "enter" => {
                 let text = n.text.trim().to_string();
-                if let Some((verb, input, _)) = self.naming_target() {
-                    self.custom_name = (!text.is_empty()).then_some((verb, input, text));
+                if let Some((key, input, _)) = self.naming_target() {
+                    self.custom_name = (!text.is_empty()).then_some((key, input, text));
                 }
                 self.naming = None;
             }
@@ -738,42 +1042,53 @@ impl Studio {
         true
     }
 
-    /// What "Upload to …" sends: the last run's results if there are any,
-    /// otherwise the files themselves.
     // -------------------------------------------------------------- compare
 
+    /// The chosen recipe makes a picture worth comparing by eye.
+    fn comparable(&self) -> bool {
+        let Some(o) = self.recipe.output else { return false };
+        let changes = !self.recipe.actions.is_empty();
+        o.is_video() && o != Output::Loop && (o.plan().is_some() || changes)
+    }
+
     fn open_compare(&mut self, cx: &mut Context<Self>) {
-        let Some(verb) = self.selected else { return };
-        if verb.plan().is_none() {
+        if !self.comparable() {
+            self.compare = None;
             return;
         }
+        let key = self.recipe.key();
         // At 100%: in the whole frame, shrunk to fit, they look alike.
         let view = self.compare.as_ref().map_or(View::Actual, |c| c.view);
-        self.compare = Some(Compare { verb, view, before: None, after: None, error: None, split: 0.5, loaded_for: None });
-        self.ensure_preview(verb, cx);
+        self.compare = Some(Compare { key: key.clone(), view, before: None, after: None, error: None, split: 0.5, loaded_for: None });
+        self.ensure_preview(key, cx);
         self.refresh_compare(cx);
         cx.notify();
     }
 
     /// Loads the compare frames once the sample is ready.
     fn refresh_compare(&mut self, cx: &mut Context<Self>) {
-        let Some(verb) = self.compare.as_ref().map(|c| c.verb) else { return };
-        let Some(m) = self.media().find(|m| verb.fits(m)).cloned() else { return };
+        let Some(key) = self.compare.as_ref().map(|c| c.key.clone()) else { return };
+        let Some(o) = key.output else { return };
+        let Some(m) = self.media().find(|m| o.fits(m)).cloned() else { return };
         let Some(c) = &mut self.compare else { return };
-        let Some(preview) = self.previews.get(&c.verb).filter(|p| p.path == m.path) else { return };
+        let Some(preview) = self.previews.get(&key).filter(|p| p.path == m.path) else { return };
         let sample = match &preview.result {
-            Some(Ok((_, sample))) => sample.clone(),
+            Some(Ok((_, Some(sample)))) => sample.clone(),
+            Some(Ok((_, None))) => {
+                c.error = Some("nothing to see: the picture isn't changed".into());
+                return;
+            }
             Some(Err(e)) => {
                 c.error = Some(e.clone());
                 return;
             }
             None => return,
         };
-        let key = (Arc::as_ptr(&sample) as usize) ^ (c.view == View::Actual) as usize;
-        if c.loaded_for == Some(key) {
+        let id = (Arc::as_ptr(&sample) as usize) ^ (c.view == View::Actual) as usize;
+        if c.loaded_for == Some(id) {
             return;
         }
-        c.loaded_for = Some(key);
+        c.loaded_for = Some(id);
         c.before = None;
         c.after = None;
         c.error = None;
@@ -787,7 +1102,7 @@ impl Studio {
                     let made = media::probe(&sample.path)?;
                     frames::compare_pair(
                         &m.path,
-                        sample.at + mid,
+                        sample.source_time(mid),
                         &sample.path,
                         mid,
                         (m.width, m.height),
@@ -800,7 +1115,7 @@ impl Studio {
                 .await;
             this.update(cx, |s, cx| {
                 if let Some(c) = &mut s.compare
-                    && c.verb == verb
+                    && c.key == key
                     && c.view == view
                 {
                     match frames {
@@ -835,7 +1150,7 @@ impl Studio {
         let x0 = (w - width) / 2.0;
         let y = strip_top(w, h);
         // In the theatre it's the timeline along the bottom.
-        let k = ease_out(self.theatre_k);
+        let k = self.theatre_k.value;
         let (tx, ty, tw) = if self.single_timed().is_some_and(|m| m.kind == Kind::Audio) {
             let (x, y, ww, _) = audio_wave_rect(w, h);
             (x, y, ww)
@@ -856,6 +1171,12 @@ impl Studio {
         let duration = m.duration;
         let min_len = 0.5_f64.min(duration);
         let end = self.trim.end.unwrap_or(duration);
+        let value = |s: &Self| match handle {
+            Handle::Start => s.trim.start,
+            Handle::End => s.trim.end.unwrap_or(duration),
+            Handle::Playhead => s.playhead,
+        };
+        let before = value(self);
         match handle {
             Handle::Start => {
                 self.trim.start = t.min(end - min_len).max(0.0);
@@ -872,6 +1193,13 @@ impl Studio {
             }
             Handle::Playhead => self.playhead = t,
         }
+        // The pointer's speed, smoothed, for when it lets go.
+        let since = self.drag_moved_at.elapsed().as_secs_f32();
+        if since > 0.001 {
+            let v = ((value(self) - before) as f32 / since).clamp(-60.0, 60.0);
+            self.drag_v = if since > 0.1 { v } else { 0.6 * self.drag_v + 0.4 * v };
+            self.drag_moved_at = Instant::now();
+        }
         self.moved_at = Instant::now();
         cx.notify();
     }
@@ -882,7 +1210,8 @@ impl Studio {
     /// sample being made, compare pictures being fetched, a job that can't
     /// count (an upload, the speech model loading).
     fn waiting(&self, cx: &App) -> bool {
-        let sampling = self.selected.is_some_and(|v| self.previews.get(&v).is_some_and(|p| p.result.is_none()));
+        let sampling = self.previews.get(&self.recipe.key()).is_some_and(|p| p.result.is_none())
+            || matches!(self.hovered, Some(Hover::Output(o)) if self.guess(&self.with_output(o)) == Guess::Weighing);
         let comparing = self.compare.as_ref().is_some_and(|c| c.before.is_none() && c.error.is_none());
         let uncertain = self.batch.read(cx).tasks.iter().any(|t| matches!(t.state, State::Running(None)));
         let testing = self.card.as_ref().is_some_and(|c| matches!(c.status, Some(None)));
@@ -893,14 +1222,24 @@ impl Studio {
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32().min(0.1);
         self.last = now;
-        let t = self.started.elapsed().as_secs_f32();
+        self.dt = dt;
+        self.frame += 1;
         let batch = self.batch.read(cx);
         let busy = !batch.idle();
         let dragging = cx.has_active_drag();
         let open = !self.files.is_empty() || busy;
+        // With reduced motion, the idle drift stands still.
+        let lively = busy || dragging || self.player.is_some() || self.waiting_k > 0.01;
+        if !spring::reduced() || lively {
+            self.clock += dt;
+        }
+        let t = self.clock;
 
         let activity = if dragging {
             0.9
+        } else if self.player.is_some() {
+            // The bubble lives with the sound.
+            0.2 + 0.7 * self.vu[0].max(self.vu[1]).powi(2)
         } else if busy {
             0.55
         } else if self.bubble_hovered && !open {
@@ -910,21 +1249,26 @@ impl Studio {
         } else {
             0.14
         };
+        let mut ambient = (self.activity - activity).abs() > 0.002;
         ease(&mut self.activity, activity, 3.0, dt);
-        ease(&mut self.swell, if dragging { 1.0 } else { 0.0 }, 6.0, dt);
-        self.flow += dt * (0.6 + 3.0 * self.activity);
+        self.swell.set_target(if dragging { 1.0 } else { 0.0 });
+        self.swell.step(dt, WOBBLY);
+        if !spring::reduced() || lively {
+            self.flow += dt * (0.6 + 3.0 * self.activity);
+        }
         // The panel blooms open, and folds away a little quicker.
-        let target = if open { 1.0 } else { 0.0 };
-        let rate = if open { 3.2 } else { 4.5 };
-        ease(&mut self.reveal, target, rate, dt);
-        if (self.reveal - target).abs() < 0.002 {
-            self.reveal = target;
+        self.reveal.set_target(if open { 1.0 } else { 0.0 });
+        self.reveal.step(dt, if open { GENTLE } else { FOLD });
+        if open != self.drops_open {
+            self.drops_open = open;
+            self.drops_changed = now;
         }
-        ease(&mut self.thumb_alpha, if self.thumb.is_some() { 1.0 } else { 0.0 }, 2.0, dt);
-        ease(&mut self.theatre_k, if self.theatre { 1.0 } else { 0.0 }, 5.0, dt);
-        if (self.theatre_k - if self.theatre { 1.0 } else { 0.0 }).abs() < 0.002 {
-            self.theatre_k = if self.theatre { 1.0 } else { 0.0 };
-        }
+        let thumb = if self.thumb.is_some() { 1.0 } else { 0.0 };
+        ambient |= (self.thumb_alpha - thumb).abs() > 0.002;
+        ease(&mut self.thumb_alpha, thumb, 2.0, dt);
+        self.theatre_k.set_target(if self.theatre { 1.0 } else { 0.0 });
+        self.theatre_k.step(dt, SNAPPY);
+        self.step_drawn(dt);
 
         let fill = if busy {
             0.04 + 0.96 * batch.progress()
@@ -934,11 +1278,45 @@ impl Studio {
             0.0
         };
         let rate = if fill > self.fill { 4.0 } else { 1.2 };
+        ambient |= (self.fill - fill).abs() > 0.002;
         ease(&mut self.fill, fill, rate, dt);
         let waiting = self.waiting(cx);
-        ease(&mut self.waiting_k, if waiting { 1.0 } else { 0.0 }, 3.0, dt);
+        let w = if waiting { 1.0 } else { 0.0 };
+        ambient |= (self.waiting_k - w).abs() > 0.002;
+        ease(&mut self.waiting_k, w, 3.0, dt);
         if self.waiting_k > 0.01 {
             self.activity = self.activity.max(0.85 * self.waiting_k);
+        }
+
+        // The bubble takes the result's size (as the square root, gently),
+        // for what's hovered or else what's chosen.
+        let target = (|| {
+            let o = match self.hovered {
+                Some(Hover::Output(o)) => o,
+                _ => self.recipe.output?,
+            };
+            let Guess::Bytes(bytes) = self.guess(&self.with_output(o)) else { return None };
+            let input: u64 = self.media().filter(|m| o.fits(m)).map(|m| m.size).sum();
+            (input > 0).then(|| (bytes as f32 / input as f32).sqrt().clamp(0.72, 1.3))
+        })()
+        .unwrap_or(1.0);
+        // A card or the comparison: the bubble shrinks and floats up.
+        let comparing = self.compare.is_some() || self.card.is_some();
+        let size = if self.files.is_empty() || comparing { 1.0 } else { target };
+        self.bubble_scale.set_target(size * if comparing { 0.4 } else { 1.0 });
+        self.bubble_scale.step(dt, GENTLE);
+        for (i, e) in recipe::EXTRAS.into_iter().enumerate() {
+            let k = if self.recipe.extras.contains(&e) { 1.0 } else { 0.0 };
+            ambient |= (self.sat_k[i] - k).abs() > 0.002;
+            ease(&mut self.sat_k[i], k, 5.0, dt);
+        }
+        // An output rested on a moment gets weighed.
+        if let Some(Hover::Output(o)) = self.hovered
+            && self.hovered_at.elapsed().as_secs_f32() > 0.35
+            && self.guess(&self.with_output(o)) == Guess::Unknown
+            && !self.previews.contains_key(&self.with_output(o).key())
+        {
+            self.ensure_preview(self.with_output(o).key(), cx);
         }
 
         let kinds: Vec<Kind> = self.media().map(|m| m.kind).collect();
@@ -952,7 +1330,287 @@ impl Studio {
             d -= 1.0;
         }
         self.hue = (self.hue + d * (1.0 - (-2.0 * dt).exp())).rem_euclid(1.0);
+        ambient |= d.abs() > 0.002;
+        self.ambient_moving = ambient;
         t
+    }
+
+    /// The timeline's ends and playhead as drawn: exactly where they are
+    /// while anything's dragged or playing; otherwise springing there (so a
+    /// released handle carries on a little and settles).
+    fn step_drawn(&mut self, dt: f32) {
+        let (start, end) = self.cut();
+        let real = [start as f32, end as f32, self.playhead as f32];
+        let exact = self.dragging.is_some() || self.player.is_some();
+        for (s, r) in self.drawn.iter_mut().zip(real) {
+            if exact {
+                s.snap(r);
+            } else {
+                s.set_target(r);
+                s.step(dt, GENTLE);
+            }
+        }
+    }
+
+    /// Lets go of what was dragged: its drawn self keeps the pointer's
+    /// speed, and settles where it was let go.
+    fn release_drag(&mut self, handle: Handle) {
+        let i = match handle {
+            Handle::Start => 0,
+            Handle::End => 1,
+            Handle::Playhead => 2,
+        };
+        // A pointer that had stopped before letting go has no speed left.
+        let v = if self.drag_moved_at.elapsed() < Duration::from_millis(60) { self.drag_v } else { 0.0 };
+        self.drawn[i].velocity = v;
+        self.drag_v = 0.0;
+    }
+
+    /// Anything still moving that wants every frame.
+    fn moving(&self, cx: &App) -> bool {
+        let springs = [&self.reveal, &self.theatre_k, &self.swell, &self.bubble_scale, &self.bubble_lift];
+        springs.iter().any(|s| !s.settled())
+            || self.drawn.iter().any(|s| !s.settled())
+            || self.drops_moving.get()
+            || self.player.is_some()
+            || self.dragging.is_some()
+            || self.eq_drag.is_some()
+            || cx.has_active_drag()
+            || !self.batch.read(cx).idle()
+            || self.waiting(cx)
+    }
+
+    /// Asks for the next frame only when something needs it: every frame
+    /// while anything moves; ~30 fps for the idle drift and slow things
+    /// (a caret, a waveform filling in); none at all when still.
+    fn schedule_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.moving(cx) {
+            window.request_animation_frame();
+            return;
+        }
+        let weigh_soon = matches!(self.hovered, Some(Hover::Output(o)) if self.guess(&self.with_output(o)) == Guess::Unknown
+            && !self.previews.contains_key(&self.with_output(o).key()));
+        let slow = !spring::reduced()
+            || self.ambient_moving
+            || self.theatre
+            || self.naming.is_some()
+            || self.card.is_some()
+            || weigh_soon
+            || self.envelope.as_ref().is_some_and(|e| !e.done.load(std::sync::atomic::Ordering::Relaxed));
+        if slow && !self.tick_pending {
+            self.tick_pending = true;
+            // Aim for 33 ms frame to frame: wait less when frames are slow.
+            let interval = self.tick_at.elapsed().as_secs_f32() * 1000.0;
+            self.tick_at = Instant::now();
+            if interval < 200.0 {
+                self.tick_ms = (self.tick_ms + 0.3 * (33.0 - interval)).clamp(2.0, 33.0);
+            }
+            let wait = Duration::from_micros((self.tick_ms * 1000.0) as u64);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                this.update(cx, |s, cx| {
+                    s.tick_pending = false;
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    // ---------------------------------------------------------------- sound
+
+    /// What the sound actions found about the file in view, once read.
+    fn found(&self) -> Option<crate::wave::Found> {
+        let e = self.envelope.as_ref()?;
+        e.done.load(std::sync::atomic::Ordering::Relaxed).then(|| *e.found.lock().unwrap())
+    }
+
+    /// Whether a sound action belongs in the columns now: Both ears only
+    /// for a one-sided file, EQ once there's a curve (both once chosen).
+    fn offered(&self, a: Action) -> bool {
+        self.recipe.actions.contains(&a)
+            || match a {
+                Action::BothEars => self.found().is_some_and(|f| f.one_sided().is_some()),
+                Action::Eq => !self.recipe.sound.eq.is_flat(),
+                _ => true,
+            }
+    }
+
+    /// Level voices' plan for the file in view, once worked out.
+    fn level_plan(&self) -> Option<Arc<crate::level::Plan>> {
+        let m = self.single_timed()?;
+        job::known_plan(m, &self.trim)
+    }
+
+    /// What Level voices brings along without being chosen: Normalise
+    /// always; Clean up when it lifts a voice a lot.
+    fn implied(&self) -> Vec<Action> {
+        let level = self.media().any(|m| self.recipe.active(m).contains(&Action::LevelVoices));
+        let mut v = Vec::new();
+        if level && !self.recipe.actions.contains(&Action::Normalise) {
+            v.push(Action::Normalise);
+        }
+        if level
+            && !self.recipe.actions.contains(&Action::CleanUp)
+            && self.level_plan().is_some_and(|p| p.useful() && p.max_boost > crate::level::CLEAN_ABOVE)
+        {
+            v.push(Action::CleanUp);
+        }
+        v
+    }
+
+    /// Starts working out Level voices' plan for the file in view, if it's
+    /// wanted and the speakers model is here (it's fetched only when making).
+    fn want_level_plan(&mut self, cx: &mut Context<Self>) {
+        let Some(m) = self.single_timed().cloned() else { return };
+        if !self.recipe.active(&m).contains(&Action::LevelVoices)
+            || self.level_busy.is_some()
+            || job::known_plan(&m, &self.trim).is_some()
+            || crate::level::model().is_none()
+        {
+            return;
+        }
+        let trim = self.trim;
+        self.level_busy = Some((m.path.clone(), trim));
+        cx.spawn(async move |this, cx| {
+            let r = cx.background_executor().spawn(async move { job::level_plan(&m, &trim, false, |_| {}) }).await;
+            if let Err(e) = r {
+                eprintln!("medipulator: levelling voices: {e:#}");
+            }
+            this.update(cx, |s, cx| {
+                s.level_busy = None;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// What playback should do to the sound: the live effects, and the
+    /// filter to decode through (Clean up).
+    fn sound_fx(&self) -> (sound::Fx, Option<String>) {
+        let Some(m) = self.single_timed() else { return Default::default() };
+        let mut active = self.recipe.active(m);
+        active.extend(self.implied());
+        let found = self.found().unwrap_or_default();
+        let settings = &self.recipe.sound;
+        let mut fx = sound::Fx::default();
+        if active.contains(&Action::Eq) {
+            fx.eq = Some(settings.eq);
+        }
+        if active.contains(&Action::RemoveHum) {
+            fx.hum = Some(settings.mains.unwrap_or(found.mains()));
+        }
+        if active.contains(&Action::BothEars) {
+            fx.ear = Some(settings.ear.or(found.one_sided()).unwrap_or(0));
+        }
+        if active.contains(&Action::Normalise) {
+            let (a, b) = self.cut();
+            let target = sound::target_lufs(self.recipe.output_for(m));
+            let lift = self.envelope.as_ref().and_then(|e| e.loudness(a, b)).map_or(0.0, |l| (target - l).clamp(-20.0, 24.0));
+            fx.normalise = Some(lift);
+        }
+        if active.contains(&Action::LevelVoices)
+            && let Some(p) = self.level_plan().filter(|p| p.useful())
+        {
+            fx.level = Some(sound::LevelCurve { start: self.trim.start, gains: p.gains.clone() });
+            // After levelling, everyone is about as loud as the loudest was.
+            let target = sound::target_lufs(self.recipe.output_for(m));
+            fx.normalise = Some((target - (p.target - 0.691)).clamp(-20.0, 24.0));
+        }
+        (fx, active.contains(&Action::CleanUp).then(sound::clean_filter))
+    }
+
+    /// Keeps playback's sound in step with the recipe: live effects change
+    /// at once; Clean up starts the sound again from where it is.
+    fn sync_sound(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.want_level_plan(cx);
+        self.step_meter();
+        let (fx, decode) = self.sound_fx();
+        // Overs belong to the sound as it was: a change starts afresh.
+        if fx != self.overs_for {
+            self.overs.clear();
+            self.overs_for = fx.clone();
+        }
+        self.live.set(fx);
+        if self.player.as_ref().is_some_and(|p| p.decode_filter != decode) {
+            self.pause();
+            self.play(window);
+        }
+    }
+
+    /// Reads the meter from what's playing: the level falls back at
+    /// ~24 dB a second; a peak is held 1.5 s; going over −1.5 dB flashes the
+    /// bubble and marks the waveform. Also finds, once, where the recording
+    /// itself clips.
+    fn step_meter(&mut self) {
+        let dt = self.dt;
+        let scale = |x: f32| ((20.0 * x.max(1e-6).log10() + 48.0) / 48.0).clamp(0.0, 1.0);
+        let reading = self.player.as_ref().and_then(|p| p.meter());
+        let at = self.player.as_ref().map(|p| p.position());
+        for c in 0..2 {
+            let (peak, _) = reading.map_or((0.0, 0.0), |r| r[c]);
+            let p = scale(peak);
+            self.vu[c] = if p > self.vu[c] { p } else { (self.vu[c] - dt * 0.5).max(p) };
+            if p >= self.vu_hold[c].0 || self.vu_hold[c].1.elapsed() > Duration::from_millis(1500) {
+                self.vu_hold[c] = (p, Instant::now());
+            }
+            if peak >= OVER {
+                self.over_at = Some(Instant::now());
+                if let Some(t) = at
+                    && self.overs.last().is_none_or(|l| (t - l).abs() > 0.1)
+                {
+                    self.overs.push(t);
+                }
+            }
+        }
+        if let Some(e) = &self.envelope
+            && e.done.load(std::sync::atomic::Ordering::Relaxed)
+            && self.clips.as_ref().is_none_or(|(k, _)| *k != Arc::as_ptr(e) as usize)
+        {
+            let bins = e.bins.lock().unwrap();
+            let marks: Vec<f64> = bins
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.peak >= 0.985)
+                .map(|(i, _)| i as f64 * e.secs_per_bin)
+                .collect();
+            self.clips = Some((Arc::as_ptr(e) as usize, Arc::new(marks)));
+        }
+    }
+
+    /// Remove hum's mains: what was found, or the user's choice.
+    fn mains(&self) -> u32 {
+        self.recipe.sound.mains.unwrap_or_else(|| self.found().unwrap_or_default().mains())
+    }
+
+    /// Where the sound desk goes: (the pills' top, the EQ's rect). Under a
+    /// recording's waveform; over a video, a panel above its timeline.
+    fn desk_geometry(&self) -> (f32, (f32, f32, f32, f32)) {
+        let (w, h) = self.viewport;
+        if self.single_timed().is_some_and(|m| m.kind == Kind::Video) {
+            let (_, strip_y, _) = theatre_strip(w, h);
+            let ew = (w - 120.0).min(820.0);
+            let eh = 150.0;
+            let ey = strip_y - 44.0 - eh;
+            (ey - 48.0, ((w - ew) / 2.0, ey, ew, eh))
+        } else {
+            (desk_top(w, h), eq_rect(w, h))
+        }
+    }
+
+    /// An EQ point moved to (x, y) in the window.
+    fn drag_eq(&mut self, i: usize, x: f32, y: f32) {
+        let (_, (ex, ey, ew, eh)) = self.desk_geometry();
+        let b = &mut self.recipe.sound.eq.bands[i];
+        b.freq = eq_freq((x - ex) / ew);
+        b.gain = (((ey + eh / 2.0 - y) / (eh / 2.0 - EQ_PAD)) * EQ_RANGE).clamp(-EQ_RANGE, EQ_RANGE);
+        // Near the middle line: exactly flat.
+        if b.gain.abs() < 0.4 {
+            b.gain = 0.0;
+        }
+        self.recipe.actions.insert(Action::Eq);
     }
 
     // -------------------------------------------------------------- theatre
@@ -990,7 +1648,8 @@ impl Studio {
             self.playhead = start;
         }
         let (vw, vh) = self.video_pixels(&m, window);
-        match Player::start(&m, self.playhead, vw, vh) {
+        let (_, decode) = self.sound_fx();
+        match Player::start(&m, self.playhead, vw, vh, self.live.clone(), decode) {
             Ok(p) => self.player = Some(p),
             Err(e) => eprintln!("medipulator: can't play: {e:#}"),
         }
@@ -1023,7 +1682,7 @@ impl Studio {
     /// Each frame in the theatre: advances playback, or fetches the frame
     /// at the playhead (proxy at once, the exact one once it rests).
     fn update_video(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.theatre_k <= 0.0 {
+        if self.theatre_k.value <= 0.0 {
             return;
         }
         let Some(m) = self.single_timed().cloned() else { return };
@@ -1109,7 +1768,7 @@ impl Studio {
             // In the theatre the window takes the video's shape, so the
             // picture runs to its edges.
             Some((vw, vh)) if self.theatre => theatre_size(vw, vh, cx),
-            _ if open || self.reveal > 0.01 => full_size(cx),
+            _ if open || self.reveal.value > 0.01 => full_size(cx),
             _ => COMPACT,
         };
         // Maximised (or full screen): the user chose the size.
@@ -1140,8 +1799,41 @@ fn video_rect(w: f32, h: f32) -> (f32, f32, f32, f32) {
 
 /// For a recording, the waveform fills the middle of the theatre.
 fn audio_wave_rect(w: f32, h: f32) -> (f32, f32, f32, f32) {
-    (40.0, h * 0.2, w - 80.0, h * 0.5)
+    (40.0, h * 0.12, w - 80.0, h * 0.36)
 }
+
+/// Under a recording's waveform in the theatre: the sound actions' row.
+fn desk_top(w: f32, h: f32) -> f32 {
+    let (_, y, _, wh) = audio_wave_rect(w, h);
+    y + wh + 46.0
+}
+
+/// And under that, the EQ: (left, top, width, height).
+fn eq_rect(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let ew = (w - 80.0).min(880.0);
+    let top = desk_top(w, h) + 48.0;
+    ((w - ew) / 2.0, top, ew, (h - top - 44.0).clamp(90.0, 210.0))
+}
+
+/// What counts as too loud (linear; −1.5 dB, Normalise's ceiling).
+const OVER: f32 = 0.841;
+
+/// The EQ's room above and below its ±range.
+const EQ_PAD: f32 = 12.0;
+
+/// Across the EQ (0..1) → Hz, on a log scale; and back.
+fn eq_freq(u: f32) -> f32 {
+    let (lo, hi) = EQ_FREQS;
+    lo * (hi / lo).powf(u.clamp(0.0, 1.0))
+}
+
+fn eq_u(f: f32) -> f32 {
+    let (lo, hi) = EQ_FREQS;
+    (f / lo).ln() / (hi / lo).ln()
+}
+
+/// Each EQ point's own colour (the neon sweep, low to high).
+const EQ_HUES: [(f32, f32, f32); 5] = [(0.08, 0.95, 0.58), (0.97, 0.9, 0.62), (0.88, 0.85, 0.62), (0.76, 0.85, 0.66), (0.53, 0.85, 0.6)];
 
 /// The window in the theatre: the video's shape, as big as fits.
 fn theatre_size(vw: u32, vh: u32, cx: &App) -> (f32, f32) {
@@ -1165,7 +1857,14 @@ fn clock(secs: f64) -> String {
 /// clear of the job list at the bottom.
 fn strip_top(w: f32, h: f32) -> f32 {
     let (_, by) = bubble_centre(w, h);
-    (h - 200.0).min(by + RADIUS + 170.0)
+    (h - 180.0).min(by + RADIUS + 190.0)
+}
+
+/// Where the heading ("1 recording · 1 video") starts; with several files
+/// it leaves room above for their chips.
+fn header_top(by: f32, radius: f32, files: usize) -> f32 {
+    let floor = if files > 1 { 64.0 } else { 26.0 };
+    (by - radius - 108.0).max(floor)
 }
 
 fn bubble_centre(w: f32, h: f32) -> (f32, f32) {
@@ -1177,8 +1876,22 @@ fn bubble_centre(w: f32, h: f32) -> (f32, f32) {
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.animate(cx);
+        self.sync_sound(window, cx);
         self.fit_window(window, cx);
-        window.request_animation_frame();
+        self.schedule_frame(window, cx);
+        if std::env::var_os("MEDIPULATOR_FPS").is_some() {
+            // Hidden: frames drawn each second, and why.
+            thread_local!(static COUNT: Cell<(Instant, u32)> = Cell::new((Instant::now(), 0)));
+            COUNT.with(|c| {
+                let (since, n) = c.get();
+                if since.elapsed() >= Duration::from_secs(1) {
+                    eprintln!("{n} fps · moving {} · ambient {} · reduced {} · act {:.4} fill {:.4} wait {:.4} thumb {:.4} hue {:.4} sat {:?}", self.moving(cx), self.ambient_moving, spring::reduced(), self.activity, self.fill, self.waiting_k, self.thumb_alpha, self.hue, self.sat_k);
+                    c.set((Instant::now(), 0));
+                } else {
+                    c.set((since, n + 1));
+                }
+            });
+        }
 
         let viewport = window.viewport_size();
         let (w, h) = (f32::from(viewport.width), f32::from(viewport.height));
@@ -1186,24 +1899,40 @@ impl Render for Studio {
         // The window may not have resized yet: lay out for what it is.
         let compact = w < 500.0;
         let (bx, by) = if compact { (w / 2.0, h / 2.0) } else { bubble_centre(w, h) };
-        let reveal = if compact { 0.0 } else { self.reveal };
+        let reveal = if compact { 0.0 } else { self.reveal.value.clamp(0.0, 1.0) };
         let shown = smoothstep(0.35, 1.0, reveal);
         // A card or the comparison: the bubble floats up above it.
         let comparing = self.compare.is_some() || self.card.is_some();
 
         let base_r = COMPACT_RADIUS + (RADIUS - COMPACT_RADIUS) * reveal;
         self.update_video(window, cx);
-        let tk = ease_out(self.theatre_k);
-        let calm = 1.0 - tk;
+        // The theatre's spring overshoots a touch: the corner bubble may dip
+        // past its spot, but nothing fades below nothing.
+        let tk = self.theatre_k.value.max(0.0);
+        let calm = (1.0 - tk).clamp(0.0, 1.0);
         // Waiting: the bubble breathes.
         let breath = 1.0 + 0.06 * self.waiting_k * (t * std::f32::consts::TAU * 0.8).sin();
-        let radius = base_r * (1.0 + 0.1 * self.swell) * breath * if comparing { 0.4 } else { 1.0 };
-        let by_draw = if comparing { 30.0 + radius + 20.0 } else { by };
+        let scale = lerp(1.0, self.bubble_scale.value, if comparing { 1.0 } else { reveal });
+        let radius = base_r * (1.0 + 0.1 * self.swell.value) * breath * scale;
+        // Floating up above a card or the comparison, by a spring.
+        let lift = if comparing { 30.0 + base_r * 0.4 + 20.0 - by } else { 0.0 };
+        self.bubble_lift.set_target(lift);
+        self.bubble_lift.step(self.dt, GENTLE);
+        let by_draw = by + self.bubble_lift.value;
         // In the theatre the bubble floats up to the corner: the way back.
-        let radius = lerp(radius, 15.0, tk);
+        let level = if self.player.is_some() { self.vu[0].max(self.vu[1]) } else { 0.0 };
+        let radius = lerp(radius, 15.0 + 9.0 * level * level, tk);
         let bx = lerp(bx, 36.0, tk);
         let by_draw = lerp(by_draw, 34.0, tk);
         let thumb = self.thumb.clone();
+        // What's being done, as little bubbles inside.
+        let marks: Vec<Action> = self
+            .recipe
+            .actions
+            .iter()
+            .copied()
+            .filter(|a| a.conflict(self.recipe.output).is_none() && self.media().any(|m| a.fits(m)))
+            .collect();
         let look = Look {
             activity: self.activity,
             hue: self.hue,
@@ -1213,13 +1942,14 @@ impl Render for Studio {
             opacity: 1.0,
             flow: self.flow,
             t,
+            marks: (!self.files.is_empty()).then_some(marks.len()),
         };
         let thumb_alpha = self.thumb_alpha * 0.9;
         let cache = self.cache.clone();
 
         // The panel: a dark rounded sheet growing out of the bubble.
         let panel = {
-            let k = ease_out(reveal);
+            let k = reveal;
             let (pw, ph) = (lerp(radius * 2.0, w - 12.0, k), lerp(radius * 2.0, h - 12.0, k));
             let r = lerp(radius, PANEL_RADIUS, k);
             div()
@@ -1256,7 +1986,9 @@ impl Render for Studio {
             window.on_mouse_event(move |ev: &MouseUpEvent, phase, _, cx| {
                 if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
                     this.update(cx, |s, cx| {
-                        if s.dragging.take().is_some() {
+                        s.eq_drag = None;
+                        if let Some(handle) = s.dragging.take() {
+                            s.release_drag(handle);
                             s.on_trim_done(cx);
                         }
                     })
@@ -1278,6 +2010,17 @@ impl Render for Studio {
                 this.add_files(paths.paths().to_vec(), cx);
             }))
             .child(listeners)
+            // Drag the window by its top edge. Underneath everything, so
+            // whatever sits up there (the file chips) is still pressable.
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(w))
+                    .h(px(40.0))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move()),
+            )
             .child(panel);
         // The bubble goes on top of everything (in the theatre it's the way
         // back, in the corner over the video).
@@ -1312,7 +2055,7 @@ impl Render for Studio {
                             this.compare = None;
                         } else if this.files.is_empty() {
                             this.choose_files(this.press_shift, cx);
-                        } else if this.selected.is_some() {
+                        } else if this.runnable() {
                             this.start(cx);
                         }
                         cx.notify();
@@ -1331,25 +2074,132 @@ impl Render for Studio {
                 if calm > 0.0 {
                     let base_radius = COMPACT_RADIUS + (RADIUS - COMPACT_RADIUS) * reveal;
                     root = root.child(self.header(w, by, base_radius, shown * calm));
-                    if let Some(tray) = self.tray(w, cx) {
+                    let top = header_top(by, base_radius, self.files.len()) - 42.0;
+                    if let Some(tray) = self.tray(w, top.max(14.0), cx) {
                         root = root.child(div().opacity(shown * calm).child(tray));
                     }
-                    root = root.children(self.droplets(bx, by, reveal, shown * calm, cx));
-                    root = root.children(self.action_row(bx, by, shown * calm, cx));
+                    root = root.children(self.droplets(t, bx, by, shown * calm, cx));
+                    let frame = self.frame;
+                    self.drops.borrow_mut().retain(|_, a| a.seen == frame);
+                    root = root.children(self.sentence(bx, by, shown * calm, cx));
                 }
                 if tk > 0.0 {
-                    root = root.children(self.theatre_view(w, h, tk, cx));
+                    root = root.children(self.theatre_view(w, h, tk.min(1.0), cx));
                 }
                 root = root.children(self.timeline(t, w, h, shown, cx));
+                if tk > 0.01 {
+                    root = root.children(self.sound_desk(w, h, tk.min(1.0), cx));
+                }
             }
             if calm > 0.0 {
                 root = root.child(self.task_list(t, w, h, shown * calm, cx));
             }
             if calm > 0.5 {
-                root = root.children(self.corner_buttons(w, shown, cx));
+                root = root.children(self.corner_buttons(shown, cx));
             }
         }
-        root.child(bubble).child(bubble_hit.occlude().on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+        root = root.child(bubble);
+        // Too loud: red arcs flash round the bubble's rim, and fade.
+        if let Some(at) = self.over_at {
+            let k = 1.0 - at.elapsed().as_secs_f32() / 0.7;
+            if k > 0.0 {
+                let seed = (at.duration_since(self.started).as_millis() % 997) as f32;
+                let (cx0, cy0, r) = (bx, by_draw, radius * 1.12 + 2.0);
+                root = root.child(
+                    canvas(|_, _, _| {}, move |_, _, window, _| {
+                        for i in 0..4 {
+                            let start = (seed * 0.37 + i as f32 * 1.7).rem_euclid(std::f32::consts::TAU);
+                            let span = 0.35 + 0.25 * ((seed + i as f32 * 3.1).sin() * 0.5 + 0.5);
+                            for (width, alpha) in [(7.0, 0.18), (2.2, 0.95)] {
+                                let mut arc = gpui::PathBuilder::stroke(px(width));
+                                let steps = 12;
+                                for j in 0..=steps {
+                                    let a = start + span * j as f32 / steps as f32;
+                                    let p = point(px(cx0 + r * a.cos()), px(cy0 + r * a.sin()));
+                                    if j == 0 { arc.move_to(p) } else { arc.line_to(p) }
+                                }
+                                if let Ok(path) = arc.build() {
+                                    window.paint_path(path, hsla(0.0, 0.95, 0.58, alpha * k));
+                                }
+                            }
+                        }
+                    })
+                    .absolute()
+                    .size_full(),
+                );
+            }
+        }
+        if !comparing && calm > 0.0 && !self.files.is_empty() {
+            // Each action's glyph rides its little bubble.
+            for (i, a) in marks.iter().enumerate() {
+                let (mx, my, mr) = crate::bubble::mark(i, marks.len(), self.flow);
+                let size = 2.0 * mr * radius;
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(px(bx + mx * radius - size / 2.0))
+                        .top(px(by_draw + my * radius - size / 2.0))
+                        .size(px(size))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px((size * 0.42).max(9.0)))
+                        .text_color(white(0.92 * calm * shown))
+                        .child(a.glyph()),
+                );
+            }
+            // Each side file buds off the rim, lower left, as a satellite.
+            let sats: Vec<(usize, f32, f32, f32, &'static str)> = recipe::EXTRAS
+                .into_iter()
+                .enumerate()
+                .filter(|(i, _)| self.sat_k[*i] > 0.01)
+                .map(|(i, e)| {
+                    let k = ease_out(self.sat_k[i]);
+                    let angle = (128.0 + 24.0 * i as f32).to_radians();
+                    let dist = radius * (0.9 + 0.22 * k);
+                    (i, bx + dist * angle.cos(), by_draw + dist * angle.sin(), 11.0 * k, e.label())
+                })
+                .collect();
+            for &(_, sx, sy, _, label) in &sats {
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(px(sx - 60.0 - 14.0))
+                        .top(px(sy - 8.0))
+                        .w(px(60.0))
+                        .flex()
+                        .justify_end()
+                        .text_size(px(11.0))
+                        .text_color(white(0.6 * calm * shown))
+                        .child(label),
+                );
+            }
+            let hue = self.hue;
+            let caches = self.sat_caches.clone();
+            let flow = self.flow;
+            let activity = self.activity;
+            root = root.child(
+                canvas(|_, _, _| {}, move |_, _, window, _| {
+                    for &(i, sx, sy, r, _) in &sats {
+                        let look = Look {
+                            activity: activity * 0.6,
+                            hue: hue + 0.08 * i as f32,
+                            tint: 0.3,
+                            glass: 0.2,
+                            fill: 0.0,
+                            opacity: 1.0,
+                            flow: flow + i as f32 * 2.0,
+                            t: t + i as f32,
+                            marks: None,
+                        };
+                        paint::bubble(window, sx, sy, r, look, &caches[i]);
+                    }
+                })
+                .absolute()
+                .size_full(),
+            );
+        }
+        root.child(bubble_hit.occlude().on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
             this.add_files(paths.paths().to_vec(), cx)
         })))
     }
@@ -1382,7 +2232,11 @@ impl Studio {
             let duration = self.single_timed().map_or(0.0, |m| m.duration);
             match ev.keystroke.key.as_str() {
                 "space" => self.toggle_play(window),
+                "escape" if self.sound_open => self.sound_open = false,
                 "escape" | "enter" => self.leave_theatre(),
+                "s" if self.single_timed().is_some_and(|m| m.kind == Kind::Video && m.has_audio) => {
+                    self.sound_open = !self.sound_open
+                }
                 "left" => self.seek(self.playhead - if shift { 5.0 } else { 1.0 }),
                 "right" => self.seek(self.playhead + if shift { 5.0 } else { 1.0 }),
                 "home" => self.seek(start),
@@ -1415,21 +2269,18 @@ impl Studio {
             "escape" => {
                 if self.compare.is_some() {
                     self.compare = None;
-                } else if self.selected.is_some() {
-                    self.selected = None;
+                } else if !self.recipe.is_empty() {
+                    self.recipe = Recipe::default();
+                    self.naming = None;
                 } else if !self.files.is_empty() {
                     self.clear(cx);
                 } else {
                     window.remove_window();
                 }
             }
-            "enter" => {
-                if self.selected.is_some() {
-                    self.start(cx);
-                }
-            }
+            "enter" => self.start(cx),
             "z" if self.compare.is_some() => self.toggle_compare_view(cx),
-            "c" if self.selected.is_some() && self.compare.is_none() => self.open_compare(cx),
+            "c" if self.comparable() && self.compare.is_none() => self.open_compare(cx),
             "backspace" | "delete" => self.clear(cx),
             "o" if ev.keystroke.modifiers.control => self.choose_files(ev.keystroke.modifiers.shift, cx),
             _ => {}
@@ -1439,11 +2290,19 @@ impl Studio {
 
     fn on_pointer_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let held = ev.pressed_button == Some(MouseButton::Left);
+        if let Some(i) = self.eq_drag {
+            if held {
+                self.drag_eq(i, f32::from(ev.position.x), f32::from(ev.position.y));
+                cx.notify();
+            } else {
+                self.eq_drag = None;
+            }
+        }
         if self.dragging.is_some() {
             if held {
                 self.drag_trim(f32::from(ev.position.x), cx);
-            } else {
-                self.dragging = None;
+            } else if let Some(handle) = self.dragging.take() {
+                self.release_drag(handle);
                 self.on_trim_done(cx);
             }
         }
@@ -1463,9 +2322,7 @@ impl Studio {
     }
 
     fn on_trim_done(&mut self, cx: &mut Context<Self>) {
-        if let Some(v) = self.selected {
-            self.ensure_preview(v, cx);
-        }
+        self.ensure_preview(self.recipe.key(), cx);
         cx.notify();
     }
 
@@ -1513,7 +2370,7 @@ impl Studio {
         let (title, detail) = self.summary();
         div()
             .absolute()
-            .top(px((by - radius - 108.0).max(26.0)))
+            .top(px(header_top(by, radius, self.files.len())))
             .left_0()
             .w(px(w))
             .flex()
@@ -1527,11 +2384,11 @@ impl Studio {
 
     /// With several files: a chip for each. Click one to work on it (its
     /// timeline, its cut); × takes it out. Tab cycles; Ctrl+←/→ reorders.
-    fn tray(&self, w: f32, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    fn tray(&self, w: f32, top: f32, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         if self.files.len() < 2 {
             return None;
         }
-        // Along the top edge, like tabs, between "clear" and ×: clear of the
+        // Just above the heading, between "clear" and ×: clear of the
         // droplets at any size. As many chips as fit; the chosen one always
         // among them.
         let room = w - 200.0;
@@ -1540,7 +2397,7 @@ impl Studio {
         let accent = hsla(self.hue, 0.7, 0.68, 1.0);
         let mut row = div()
             .absolute()
-            .top(px(14.0))
+            .top(px(top))
             .left(px(100.0))
             .w(px(room))
             .flex()
@@ -1651,215 +2508,514 @@ impl Studio {
         (title, detail.join(" · "))
     }
 
-    /// Two columns either side of the bubble: "for …" and "into …".
-    fn droplets(&self, bx: f32, by: f32, reveal: f32, shown: f32, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+    /// Where the columns stand: (left column's centre x, right column's
+    /// centre x, the headings' top). Fixed: they don't move with the file.
+    fn column_geometry(bx: f32, by: f32) -> (f32, f32, f32) {
+        let off = RADIUS + 70.0 + SLOT_W / 2.0;
+        (bx - off, bx + off, by - RADIUS - 46.0)
+    }
+
+    /// How many droplets a column has room for above the filmstrip (with
+    /// a row kept for "also" / "send to" and one for "more").
+    fn column_room(&self) -> usize {
+        let (w, h) = self.viewport;
+        let (_, by) = bubble_centre(w, h);
+        let (_, _, head_y) = Self::column_geometry(0.0, by);
+        let rows = ((strip_top(w, h) - 16.0 - (head_y + 24.0)) / SLOT_STEP).floor() as usize;
+        rows.saturating_sub(2).clamp(3, SHOWN)
+    }
+
+    /// Which of `all` (in slot order) a column shows, at most `cap`: those
+    /// that are on, then the recently used, then the usual favourites;
+    /// always in slot order. "more" (`open`) shows the others in their
+    /// place, so a column never grows past its room. Also whether there's
+    /// a "more" droplet.
+    fn pick<T: Copy + PartialEq>(all: &[T], open: bool, cap: usize, rank: impl Fn(T) -> (bool, usize, usize)) -> (Vec<T>, bool) {
+        if all.len() <= cap + 1 {
+            return (all.to_vec(), false);
+        }
+        let mut order: Vec<usize> = (0..all.len()).collect();
+        order.sort_by_key(|&i| {
+            let (on, recent, usual) = rank(all[i]);
+            (!on, recent, usual)
+        });
+        let first: Vec<usize> = order.iter().copied().take(cap).collect();
+        let mut keep: Vec<usize> = if open {
+            order.into_iter().filter(|i| !first.contains(i)).take(cap).collect()
+        } else {
+            first
+        };
+        keep.sort();
+        (keep.into_iter().map(|i| all[i]).collect(), true)
+    }
+
+    /// The outputs this column offers, and which are showing.
+    fn shown_outputs(&self) -> (Vec<Output>, bool, usize) {
+        let all: Vec<Output> = recipe::OUTPUTS
+            .into_iter()
+            .map(|o| if matches!(o, Output::Sound(_)) { Output::Sound(self.sound_format()) } else { o })
+            .filter(|&o| self.output_applies(o))
+            .collect();
+        // The usual favourites, when nothing's been used lately.
+        const USUAL: [&str; 12] =
+            ["join", "good", "whatsapp", "sound", "mp4", "email", "youtube", "discord", "instagram", "archive", "loop", "webp"];
+        let chosen = self.recipe.output.map(Output::slot);
+        let (shown, more) = Self::pick(&all, self.more[0], self.column_room(), |o| {
+            let id = if matches!(o, Output::Sound(_)) { "sound" } else { o.id() };
+            (
+                Some(o.slot()) == chosen,
+                Recent::rank(&self.recent.outputs, id).unwrap_or(99),
+                USUAL.iter().position(|u| *u == id).unwrap_or(99),
+            )
+        });
+        (shown, more, all.len())
+    }
+
+    fn shown_actions(&self) -> (Vec<Action>, bool, usize) {
+        let all: Vec<Action> =
+            recipe::ACTIONS.into_iter().filter(|a| self.media().any(|m| a.fits(m)) && self.offered(*a)).collect();
+        let (shown, more) = Self::pick(&all, self.more[1], self.column_room(), |a| {
+            (
+                self.recipe.actions.contains(&a),
+                Recent::rank(&self.recent.actions, a.id()).unwrap_or(99),
+                recipe::ACTIONS.iter().position(|x| *x == a).unwrap_or(99),
+            )
+        });
+        (shown, more, all.len())
+    }
+
+    /// The bits of a droplet's look that are its own: a seed from its id
+    /// (not its row), so each keeps its shape whatever else is shown.
+    fn seed(id: &str, k: u32) -> f32 {
+        let mut h: u32 = 2_166_136_261 ^ k.wrapping_mul(0x9e37_79b9);
+        for b in id.bytes() {
+            h = (h ^ b as u32).wrapping_mul(16_777_619);
+        }
+        (h % 10_000) as f32 / 10_000.0
+    }
+
+    /// A droplet's motion this frame: (where, how visible, how big). It is
+    /// sent out to its slot (or back into the bubble) `order` beats after
+    /// the panel opens (or folds), and springs from wherever it is; hover and
+    /// selection grow it a little, with a soft overshoot.
+    fn motion(&self, id: &str, order: usize, slot: (f32, f32), on: bool, hovered: bool) -> ((f32, f32), f32, f32) {
+        let origin = self.drop_origin.get();
+        let mut drops = self.drops.borrow_mut();
+        let a = drops.entry(id.to_string()).or_insert_with(|| {
+            // One that appears with the panel already open (another file,
+            // "more") grows in where it stands; otherwise from the bubble.
+            let settled = self.drops_open && self.reveal.value > 0.9;
+            let from = if settled { slot } else { origin };
+            DropAnim {
+                pos: Spring2::px(from.0, from.1),
+                alpha: Spring::new(0.0),
+                scale: Spring::new(if settled { 0.92 } else { 0.6 }),
+                out: false,
+                seen: 0,
+            }
+        });
+        a.seen = self.frame;
+        // Out in order; back in, the last out goes first.
+        let beat = if self.drops_open { order } else { 14usize.saturating_sub(order) };
+        if a.out != self.drops_open && self.drops_changed.elapsed() >= STAGGER * beat as u32 {
+            a.out = self.drops_open;
+        }
+        let dt = self.dt;
+        if a.out {
+            a.pos.set_target(slot.0, slot.1);
+            a.alpha.set_target(1.0);
+            a.scale.set_target(if hovered { 1.045 } else if on { 1.02 } else { 1.0 });
+        } else {
+            a.pos.set_target(origin.0, origin.1);
+            a.alpha.set_target(0.0);
+            a.scale.set_target(0.6);
+        }
+        a.pos.step(dt, if a.out { GENTLE } else { FOLD });
+        a.alpha.step(dt, GENTLE);
+        a.scale.step(dt, WOBBLY);
+        if !(a.pos.settled() && a.alpha.settled() && a.scale.settled()) {
+            self.drops_moving.set(true);
+        }
+        (a.pos.get(), a.alpha.value.clamp(0.0, 1.0), a.scale.value)
+    }
+
+    /// A droplet: one line, its own slightly uneven corners, drifting a
+    /// little. `slot` is where it belongs; `motion` brings it there.
+    #[allow(clippy::too_many_arguments)]
+    fn droplet(
+        &self,
+        id: &str,
+        order: usize,
+        slot: (f32, f32),
+        t: f32,
+        on: bool,
+        hovered: bool,
+        faint: bool,
+        alpha: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let ((x, y), shown, scale) = self.motion(id, order, slot, on, hovered);
+        let alpha = alpha * shown;
+        let accent = hsla(self.hue, 0.7, 0.7, 1.0);
+        let corner = |k: u32| px(SLOT_H / 2.0 * scale * (0.58 + 0.42 * Self::seed(id, k)));
+        // The idle drift (still, with reduced motion: `t` stands still).
+        let dx = 2.0 * (t * (0.35 + 0.2 * Self::seed(id, 5)) + std::f32::consts::TAU * Self::seed(id, 6)).sin();
+        let dy = 2.0 * (t * (0.27 + 0.2 * Self::seed(id, 7)) + std::f32::consts::TAU * Self::seed(id, 8)).sin();
+        // Grown about its middle; the text simply rides along.
+        let (w, h) = (SLOT_W * scale, SLOT_H * scale);
+        div()
+            .id(SharedString::from(format!("drop-{id}")))
+            .absolute()
+            .left(px(x + dx - (w - SLOT_W) / 2.0))
+            .top(px(y + dy - (h - SLOT_H) / 2.0))
+            .w(px(w))
+            .h(px(h))
+            .rounded_tl(corner(1))
+            .rounded_tr(corner(2))
+            .rounded_br(corner(3))
+            .rounded_bl(corner(4))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .pl(px(16.0))
+            .pr(px(12.0))
+            .bg(if on {
+                hsla(self.hue, 0.5, 0.5, 0.24)
+            } else if hovered {
+                white(0.08)
+            } else if faint {
+                white(0.012)
+            } else {
+                white(0.035)
+            })
+            .border_1()
+            .border_color(if on {
+                accent.opacity(0.85)
+            } else if hovered {
+                accent.opacity(0.45)
+            } else {
+                white(0.07)
+            })
+            .opacity(alpha)
+            .occlude()
+            // Anything that blocks what's beneath it must take dropped files too.
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_files(paths.paths().to_vec(), cx)))
+            .cursor_pointer()
+    }
+
+    fn hover_listener(&self, what: Hover, cx: &mut Context<Self>) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
+        cx.listener(move |this, over: &bool, _, cx| {
+            if *over {
+                if this.hovered != Some(what) {
+                    this.hovered = Some(what);
+                    this.hovered_at = Instant::now();
+                }
+            } else if this.hovered == Some(what) {
+                this.hovered = None;
+            }
+            cx.notify();
+        })
+    }
+
+    /// The figures on the right of a droplet: tabular, so sizes line up.
+    fn figures(text: String, a: f32) -> gpui::Div {
+        let mut font = gpui::font(FONT);
+        font.features = gpui::FontFeatures(Arc::new(vec![("tnum".into(), 1)]));
+        div().flex_none().font(font).text_size(px(12.0)).text_color(white(a)).child(text)
+    }
+
+    /// The two columns: *as* (outputs, then the side files "also") and
+    /// *with* (actions, then the places to send to).
+    fn droplets(&self, t: f32, bx: f32, by: f32, shown: f32, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
         let busy = !self.batch.read(cx).idle();
         let mut out = Vec::new();
-        // Left: what it's for, then where it goes. Right: what it becomes.
-        let mut left: Vec<Entry> = self.presets().into_iter().map(|(a, c, e)| Entry::Act(a, c, e)).collect();
-        if !self.files.is_empty() {
-            if !left.is_empty() {
-                left.push(Entry::Heading("send to"));
-            }
-            left.extend((0..self.dests.len()).map(Entry::Place));
-            left.push(Entry::AddPlace);
-        }
-        let right: Vec<Entry> = self.conversions().into_iter().map(|(a, c, e)| Entry::Act(a, c, e)).collect();
-        let first_heading = |e: &[Entry]| if matches!(e.first(), Some(Entry::Place(_) | Entry::AddPlace)) { "send to" } else { "for" };
-        let columns = [(-1.0, first_heading(&left), left), (1.0, "into", right)];
-        let count_all: usize = columns.iter().map(|c| c.2.len()).sum();
+        let (lx, rx, head_y) = Self::column_geometry(bx, by);
+        let top = head_y + 24.0;
         let total = self.media().count();
-        let send_as = self.send_as();
         let accent = hsla(self.hue, 0.7, 0.7, 1.0);
-        let mut index = 0;
-        for (side, heading, entries) in columns {
-            if entries.is_empty() {
-                continue;
+        // Droplets flow out of (and back into) the bubble's middle.
+        self.drop_origin.set((bx - SLOT_W / 2.0, by - SLOT_H / 2.0));
+        self.drops_moving.set(false);
+        let heading = |x: f32, y: f32, text: &'static str| {
+            div()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .text_size(px(12.0))
+                .text_color(white(0.5 * shown))
+                .child(text)
+                .into_any_element()
+        };
+
+        // ------------------------------------------------ as (outputs)
+        let (outputs, more_out, all_out) = self.shown_outputs();
+        let left = lx - SLOT_W / 2.0;
+        if !outputs.is_empty() {
+            out.push(heading(left + 16.0, head_y, "as"));
+        }
+        let mut row = 0;
+        for o in &outputs {
+            let o = *o;
+            let slot = (left, top + row as f32 * SLOT_STEP);
+            let order = row;
+            row += 1;
+            let what = Hover::Output(o);
+            let hovered = self.hovered == Some(what);
+            let on = self.recipe.output.map(Output::slot) == Some(o.slot());
+            let candidate = self.with_output(o);
+            let pointless = self.recipe.actions.is_empty() && self.trim.is_whole() && self.media().all(|m| o.already(m).is_some());
+            let dim = if busy && !hovered && !on { 0.75 } else { 1.0 } * if pointless { 0.45 } else { 1.0 };
+            let count = self.fitting(o);
+            let mut right = div().flex().items_center().gap_2();
+            if let Output::Sound(f) = o {
+                right = right.child(
+                    div()
+                        .id("sound-format")
+                        .px(px(6.0))
+                        .h(px(18.0))
+                        .rounded(px(9.0))
+                        .flex()
+                        .items_center()
+                        .text_size(px(10.5))
+                        .text_color(if on { white(0.95) } else { white(0.6) })
+                        .bg(if on { accent.opacity(0.28) } else { white(0.06) })
+                        .hover(|s| s.bg(white(0.16)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.cycle_sound(true, cx);
+                        }))
+                        .child(f.label()),
+                );
             }
-            let rows = entries.len() as f32;
-            let (pw, ph) = (196.0, 44.0);
-            // The columns stand a little above the bubble's middle, and a long
-            // one packs closer, to keep clear of the filmstrip below.
-            let cy = by - 20.0;
-            let room = strip_top(self.viewport.0, self.viewport.1) - 34.0 - ph / 2.0 - cy;
-            let step = if rows > 1.0 { (2.0 * room / (rows - 1.0)).clamp(44.0, 52.0) } else { 52.0 };
-            let half_span = (rows - 1.0) * step / 2.0;
-            let top = cy - half_span;
-            let column_x = |dy: f32| {
-                // …and its curve flattens, so its ends don't touch the bubble.
-                let (rx, ry) = (RADIUS + 190.0, (RADIUS + 230.0).max(half_span * 2.2));
-                bx + side * rx * (1.0 - (dy / ry).powi(2)).max(0.0).sqrt()
+            let figure = match self.guess(&candidate) {
+                Guess::Bytes(b) => format!("≈ {}", media::human_size(b)),
+                Guess::Weighing => "weighing…".into(),
+                Guess::Unknown => String::new(),
             };
-            let heading_at = |y: f32, text: &'static str| {
+            let figure = if count < total && o != Output::Join && !figure.is_empty() {
+                format!("{figure} · {count}/{total}")
+            } else if count < total && o != Output::Join {
+                format!("{count}/{total}")
+            } else {
+                figure
+            };
+            right = right.child(Self::figures(figure, if on { 0.8 } else { 0.45 }));
+            let mut d = self
+                .droplet(o.id(), order, slot, t, on, hovered, false, dim * shown, cx)
+                .on_hover(self.hover_listener(what, cx))
+                .on_click(cx.listener(move |this, _, _, cx| this.select(o, cx)))
+                .child(div().truncate().text_size(px(13.5)).text_color(white(0.92)).child(o.label()))
+                .child(right);
+            if matches!(o, Output::Sound(_)) {
+                // The wheel steps the format.
+                d = d.on_scroll_wheel(cx.listener(|this, ev: &gpui::ScrollWheelEvent, _, cx| {
+                    let dy = f32::from(ev.delta.pixel_delta(px(20.0)).y);
+                    if dy.abs() > 0.5 && this.wheel_at.elapsed().as_millis() > 180 {
+                        this.wheel_at = Instant::now();
+                        this.cycle_sound(dy < 0.0, cx);
+                    }
+                }));
+            }
+            out.push(d.into_any_element());
+        }
+        if more_out {
+            let slot = (left, top + row as f32 * SLOT_STEP);
+            let order = row;
+            row += 1;
+            let open = self.more[0];
+            let hidden = all_out - outputs.len();
+            out.push(self.more_droplet(0, open, hidden, order, slot, t, shown, cx));
+        }
+        // also: side files, quieter, as chips.
+        let extras: Vec<Extra> = recipe::EXTRAS.into_iter().filter(|e| self.media().any(|m| e.fits(m))).collect();
+        if !extras.is_empty() && !outputs.is_empty() {
+            let y = top + row as f32 * SLOT_STEP + 4.0;
+            let mut chips = div()
+                .absolute()
+                .left(px(left + 16.0))
+                .top(px(y))
+                .flex()
+                .items_center()
+                .gap_2()
+                .opacity(shown)
+                .child(div().w(px(36.0)).text_size(px(12.0)).text_color(white(0.5)).child("also"));
+            for e in extras {
+                let on = self.recipe.extras.contains(&e);
+                let conflict = e.conflict(self.recipe.output).is_some();
+                let what = Hover::Extra(e);
+                let hovered = self.hovered == Some(what);
+                chips = chips.child(
+                    div()
+                        .id(SharedString::from(format!("extra-{}", e.id())))
+                        .h(px(24.0))
+                        .px(px(10.0))
+                        .rounded(px(12.0))
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.0))
+                        .text_color(if on { white(0.95) } else { white(0.6) })
+                        .bg(if on { accent.opacity(0.24) } else if hovered { white(0.08) } else { white(0.03) })
+                        .border_1()
+                        .border_color(if on { accent.opacity(0.8) } else { white(0.08) })
+                        .opacity(if conflict { 0.4 } else { 1.0 })
+                        .occlude()
+                        .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_files(paths.paths().to_vec(), cx)))
+                        .cursor_pointer()
+                        .on_hover(self.hover_listener(what, cx))
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_extra(e, cx)))
+                        .child(e.label()),
+                );
+            }
+            out.push(chips.into_any_element());
+        }
+
+        // ------------------------------------------------ with (actions)
+        let (actions, more_act, all_act) = self.shown_actions();
+        let left = rx - SLOT_W / 2.0;
+        if !actions.is_empty() {
+            out.push(heading(left + 16.0, head_y, "with"));
+        }
+        let mut row = 0;
+        for a in &actions {
+            let a = *a;
+            let slot = (left, top + row as f32 * SLOT_STEP);
+            let order = row + 1;
+            row += 1;
+            let what = Hover::Action(a);
+            let hovered = self.hovered == Some(what);
+            let on = self.recipe.actions.contains(&a);
+            let conflict = a.conflict(self.recipe.output).is_some();
+            let dim = if busy && !hovered && !on { 0.75 } else { 1.0 } * if conflict { 0.4 } else { 1.0 };
+            // The on state: a little switch.
+            let switch = div()
+                .flex_none()
+                .relative()
+                .w(px(26.0))
+                .h(px(14.0))
+                .rounded(px(7.0))
+                .bg(if on { accent.opacity(0.55) } else { white(0.08) })
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(2.0))
+                        .left(px(if on { 14.0 } else { 2.0 }))
+                        .size(px(10.0))
+                        .rounded_full()
+                        .bg(if on { white(0.95) } else { white(0.35) }),
+                );
+            let d = self
+                .droplet(a.id(), order, slot, t, on && !conflict, hovered, false, dim * shown, cx)
+                .on_hover(self.hover_listener(what, cx))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_action(a, cx)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().w(px(18.0)).text_size(px(11.0)).text_color(white(0.45)).child(a.glyph()))
+                        .child(div().truncate().text_size(px(13.5)).text_color(white(0.92)).child(a.label())),
+                )
+                .child(switch);
+            out.push(d.into_any_element());
+        }
+        if more_act {
+            let slot = (left, top + row as f32 * SLOT_STEP);
+            let order = row + 1;
+            row += 1;
+            out.push(self.more_droplet(1, self.more[1], all_act - actions.len(), order, slot, t, shown, cx));
+        }
+        // then send to: the places, as chips.
+        if !self.files.is_empty() {
+            let y = if actions.is_empty() { top } else { top + row as f32 * SLOT_STEP + 4.0 };
+            let mut chips = div()
+                .absolute()
+                .left(px(left + 16.0))
+                .top(px(y))
+                .w(px(SLOT_W + 60.0))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .opacity(shown)
+                .child(div().text_size(px(12.0)).text_color(white(0.5)).child("send to"));
+            let chip = |id: SharedString, hovered: bool| {
                 div()
-                    .absolute()
-                    .left(px(column_x(y - cy) - pw / 2.0))
-                    .top(px(y - 8.0))
-                    .w(px(pw))
-                    .text_center()
-                    .text_size(px(11.0))
-                    .text_color(white(0.3 * shown))
-                    .child(text)
-                    .into_any_element()
-            };
-            // The column's heading, above its first droplet.
-            out.push(heading_at(top - ph / 2.0 - 16.0, heading));
-            for (row, entry) in entries.into_iter().enumerate() {
-                let y = top + row as f32 * step;
-                if let Entry::Heading(text) = entry {
-                    out.push(heading_at(y + 4.0, text));
-                    continue;
-                }
-                let i = index;
-                index += 1;
-                // Each droplet flows out of the bubble, a beat after the last.
-                // (The beats are spread over however many there are, so the
-                // last one still arrives.)
-                let beat = 0.25 * i as f32 / count_all.max(1) as f32;
-                let k = ease_out(smoothstep(0.15 + beat, 0.75 + beat, reveal));
-                let x = lerp(bx, column_x(y - cy), k) - pw / 2.0;
-                let y = lerp(by, y, k) - ph / 2.0;
-                let hovered = self.hovered == Some(i);
-                let (label, hint, selected, faint): (SharedString, String, bool, bool) = match &entry {
-                    Entry::Act(action, count, estimate) => {
-                        let selected = matches!(action, Action::Verb(v, _) if self.selected == Some(*v));
-                        let mut hint = match action {
-                            Action::Verb(v, _) if v.listens() && crate::speech::model_dir().is_none() => {
-                                format!("first time: fetches {}", crate::speech::MODEL_SIZE)
-                            }
-                            Action::Verb(v, _) => v.hint().to_string(),
-                            Action::Join(parts) => format!("all {}, in this order", parts.len()),
-                            Action::Send(_) => String::new(),
-                        };
-                        if let Some(bytes) = estimate {
-                            hint = format!("≈ {}", media::human_size(*bytes));
-                        } else if let Action::Verb(v, _) = action
-                            && self.previews.get(v).is_some_and(|p| p.result.is_none())
-                        {
-                            hint = "weighing…".into();
-                        }
-                        if *count < total && matches!(action, Action::Verb(..)) {
-                            hint = format!("{hint} · {count} of {total}");
-                        }
-                        (action.label().into(), hint, selected, false)
-                    }
-                    Entry::Place(d) => {
-                        let hint = match send_as {
-                            Some(v) => format!("as {}", v.label()),
-                            None if total > 1 => "the originals".into(),
-                            None => "the original".into(),
-                        };
-                        (self.dests[*d].name.clone().into(), hint, false, false)
-                    }
-                    Entry::AddPlace => ("+".into(), "add a place".into(), false, true),
-                    Entry::Heading(_) => unreachable!(),
-                };
-                let dim = if busy && !hovered && !selected { 0.75 } else { 1.0 } * if faint && !hovered { 0.6 } else { 1.0 };
-                let mut d = div()
-                    .id(("droplet", i))
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .w(px(pw))
-                    .h(px(ph))
-                    .rounded(px(ph / 2.0))
+                    .id(id)
+                    .h(px(24.0))
+                    .px(px(10.0))
+                    .rounded(px(12.0))
                     .flex()
-                    .flex_col()
-                    .justify_center()
                     .items_center()
-                    .bg(if selected {
-                        hsla(self.hue, 0.5, 0.5, 0.22)
-                    } else if hovered {
-                        white(0.08)
-                    } else if faint {
-                        white(0.0)
-                    } else {
-                        white(0.035)
-                    })
+                    .text_size(px(12.0))
+                    .text_color(white(0.7))
+                    .bg(if hovered { white(0.08) } else { white(0.03) })
                     .border_1()
-                    .border_color(if selected {
-                        accent.opacity(0.85)
-                    } else if hovered {
-                        accent.opacity(0.45)
-                    } else {
-                        white(0.07)
-                    })
-                    .opacity(dim * k * shown)
+                    .border_color(if hovered { accent.opacity(0.45) } else { white(0.08) })
                     .occlude()
-                    // Anything that blocks what's beneath it must take dropped files too.
-                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_files(paths.paths().to_vec(), cx)))
                     .cursor_pointer()
-                    .on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                        if *over {
-                            this.hovered = Some(i);
-                        } else if this.hovered == Some(i) {
-                            this.hovered = None;
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .w_full()
-                            .px_4()
-                            .text_center()
-                            .truncate()
-                            .text_size(px(if faint { 18.0 } else { 14.0 }))
-                            .text_color(white(0.92))
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .px_4()
-                            .text_center()
-                            .truncate()
-                            .text_size(px(11.0))
-                            .text_color(if selected { white(0.7) } else { white(0.42) })
-                            .child(hint),
-                    );
-                d = match entry {
-                    Entry::Act(action, ..) => d.on_click(cx.listener(move |this, _, _, cx| match &action {
-                        Action::Verb(v, _) => this.select(*v, cx),
-                        Action::Send(_) | Action::Join(_) => this.run(action.clone(), cx),
-                    })),
-                    Entry::Place(di) => d
+            };
+            for (di, d) in self.dests.iter().enumerate() {
+                let what = Hover::Place(di);
+                chips = chips.child(
+                    chip(SharedString::from(format!("place-{di}")), self.hovered == Some(what))
+                        .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_files(paths.paths().to_vec(), cx)))
+                        .on_hover(self.hover_listener(what, cx))
                         .on_click(cx.listener(move |this, _, _, cx| this.send_to(di, cx)))
-                        // Right-click, or the pencil: its settings.
+                        // Right-click: its settings.
                         .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| this.open_edit(Some(di), cx)))
-                        .child(
-                            div()
-                                .id(("edit-place", di))
-                                .absolute()
-                                .right(px(12.0))
-                                .top(px(13.0))
-                                .size(px(18.0))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(11.0))
-                                .text_color(white(if hovered { 0.55 } else { 0.0 }))
-                                .hover(|s| s.text_color(white(0.95)).bg(white(0.1)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.open_edit(Some(di), cx);
-                                }))
-                                .child("✎"),
-                        ),
-                    Entry::AddPlace => d.on_click(cx.listener(|this, _, _, cx| this.open_edit(None, cx))),
-                    Entry::Heading(_) => d,
-                };
-                out.push(d.into_any_element());
+                        .child(div().max_w(px(120.0)).truncate().child(d.name.clone())),
+                );
             }
+            let what = Hover::AddPlace;
+            chips = chips.child(
+                chip("place-add".into(), self.hovered == Some(what))
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_files(paths.paths().to_vec(), cx)))
+                    .on_hover(self.hover_listener(what, cx))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_edit(None, cx)))
+                    .text_color(white(0.45))
+                    .child("+"),
+            );
+            out.push(chips.into_any_element());
         }
         out
     }
 
+    /// "more": the rest of a column, opened in place (and closed again).
+    #[allow(clippy::too_many_arguments)]
+    fn more_droplet(
+        &self,
+        column: usize,
+        open: bool,
+        hidden: usize,
+        order: usize,
+        slot: (f32, f32),
+        t: f32,
+        alpha: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let what = Hover::More(column);
+        let hovered = self.hovered == Some(what);
+        let id = if column == 0 { "more-as" } else { "more-with" };
+        self.droplet(id, order, slot, t, false, hovered, true, alpha, cx)
+            .on_hover(self.hover_listener(what, cx))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.more[column] = !this.more[column];
+                cx.notify();
+            }))
+            .child(div().text_size(px(13.0)).text_color(white(0.55)).child(if open { "back" } else { "more" }))
+            .child(Self::figures(format!("+{hidden}"), 0.4))
+            .into_any_element()
+    }
+
     // ---------------------------------------------------------------- send
 
-    /// What a send makes first: the chosen verb, if it fits anything here.
-    fn send_as(&self) -> Option<Verb> {
-        self.selected.filter(|v| self.media().any(|m| v.fits(m)))
+    /// What a send makes first: the chosen recipe, if it makes something
+    /// of anything here.
+    fn send_as(&self) -> Option<Recipe> {
+        let r = &self.recipe;
+        let makes = r.output.is_some_and(|o| o != Output::Join) || !r.actions.is_empty();
+        (makes && self.media().any(|m| r.fits(m))).then(|| r.clone())
     }
 
     /// The send droplet: a card for places that want details, else go.
@@ -1884,12 +3040,13 @@ impl Studio {
     fn send_now(&mut self, di: usize, details: Details, cx: &mut Context<Self>) {
         let Some(d) = self.dests.get(di).cloned() else { return };
         let first = self.send_as();
-        let jobs: Vec<(PathBuf, Action)> = self
+        let jobs: Vec<(PathBuf, Job)> = self
             .media()
-            .filter(|m| first.is_none_or(|v| v.fits(m)))
+            .filter(|m| first.as_ref().is_none_or(|r| r.fits(m)))
             .map(|m| {
-                let sending = Sending { dest: d.clone(), details: details.clone(), first: first.map(|v| (v, self.trim_for(m))) };
-                (m.path.clone(), Action::Send(sending))
+                let made = first.as_ref().map(|r| r.clone().with_trim(self.trim_for(m)));
+                let sending = Sending { dest: d.clone(), details: details.clone(), first: made };
+                (m.path.clone(), Job::Send(sending))
             })
             .collect();
         self.batch.update(cx, |b, cx| {
@@ -2067,11 +3224,11 @@ impl Studio {
             CardKind::Send(di) => {
                 let name = self.dests.get(di).map(|d| d.name.clone()).unwrap_or_default();
                 let what = match (self.media().count(), self.send_as()) {
-                    (1, v) => {
+                    (1, r) => {
                         let f = self.media().next().map(|m| m.name()).unwrap_or_default();
-                        v.map_or(f.clone(), |v| format!("{f} · as {}", v.label()))
+                        r.map_or(f.clone(), |r| format!("{f} · {}", r.label()))
                     }
-                    (n, v) => v.map_or(format!("{n} files"), |v| format!("{n} files · as {}", v.label())),
+                    (n, r) => r.map_or(format!("{n} files"), |r| format!("{n} files · {}", r.label())),
                 };
                 (format!("Send to {name}"), what)
             }
@@ -2242,6 +3399,8 @@ impl Studio {
                 .gap_3()
                 .opacity(shown)
                 .occlude()
+                // Anything that blocks what's beneath it must take dropped files too.
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_files(paths.paths().to_vec(), cx)))
                 .child(
                     div()
                         .flex()
@@ -2257,21 +3416,151 @@ impl Studio {
         )
     }
 
-    /// Under the bubble, once something's chosen: Start, and Compare.
-    fn action_row(&self, bx: f32, by: f32, shown: f32, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let verb = self.selected?;
-        let estimate = self.verb_entry(verb).and_then(|(_, _, e)| e);
-        let start_label = match estimate {
-            Some(b) => format!("Start · ≈ {}", media::human_size(b)),
-            None => "Start".into(),
-        };
+    /// What the pointer's over, said in words: (text, is it a warning).
+    fn hover_hint(&self) -> Option<(String, bool)> {
+        let fetch = || crate::speech::model_dir().is_none();
+        Some(match self.hovered? {
+            Hover::Output(o) => {
+                let pointless = self.recipe.actions.is_empty()
+                    && self.trim.is_whole()
+                    && self.media().all(|m| o.already(m).is_some());
+                match self.media().find_map(|m| o.already(m)).filter(|_| pointless) {
+                    Some(why) => (why.into(), true),
+                    None if o == Output::Join => (format!("all {}, {}", self.fitting(o), o.hint()), false),
+                    None => (o.hint().into(), false),
+                }
+            }
+            Hover::Action(a) => match a.conflict(self.recipe.output) {
+                Some(why) => (format!("{}: {why}", a.label()), true),
+                None if a.listens() && fetch() => {
+                    (format!("{} · the first time fetches {}", a.hint(), crate::speech::MODEL_SIZE), false)
+                }
+                None => (a.hint().into(), false),
+            },
+            Hover::Extra(e) => match e.conflict(self.recipe.output) {
+                Some(why) => (format!("{}: {why}", e.label()), true),
+                None if e.listens() && fetch() => {
+                    (format!("{} · the first time fetches {}", e.hint(), crate::speech::MODEL_SIZE), false)
+                }
+                None => (e.hint().into(), false),
+            },
+            Hover::Place(di) => {
+                let name = self.dests.get(di).map(|d| d.name.clone()).unwrap_or_default();
+                let what = match self.send_as() {
+                    Some(r) => format!("made {} first", r.label()),
+                    None if self.media().count() > 1 => "the originals".into(),
+                    None => "the original".into(),
+                };
+                (format!("to {name}: {what} · right-click for its settings"), false)
+            }
+            Hover::AddPlace => ("a new place to send things".into(), false),
+            Hover::More(_) => ("the rest of the choices".into(), false),
+        })
+    }
+
+    /// Under the bubble: the recipe as a sentence ("As WhatsApp, with pauses
+    /// cut → ≈ 1.4 MB · + .srt"), each phrase clickable to take it out; the
+    /// hint for what's hovered; Start and Compare; the result's name.
+    fn sentence(&self, bx: f32, by: f32, shown: f32, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if self.files.is_empty() {
+            return None;
+        }
         let accent = hsla(self.hue, 0.65, 0.62, 1.0);
+        let warn = hsla(0.09, 0.85, 0.66, 1.0);
+        let r = &self.recipe;
+        // A phrase: plain words, or one that's taken out when clicked.
+        let word = |t: String, a: f32| div().text_color(white(a)).child(t);
+        let phrase = |id: String, t: String, color: Hsla| {
+            div()
+                .id(SharedString::from(id))
+                .text_color(color)
+                .cursor_pointer()
+                .hover(|s| s.line_through().text_color(white(0.6)))
+                .child(t)
+        };
+        let mut line = div().flex().flex_wrap().justify_center().items_baseline().gap_x(px(5.0)).text_size(px(14.5));
+        if r.is_empty() {
+            line = line.child(word("choose what it becomes, and what to do to it".into(), 0.35));
+        } else {
+            let output = r.output.or_else(|| self.media().find_map(|m| r.output_for(m)));
+            match output {
+                Some(o) => {
+                    line = line.child(phrase("ph-out".into(), o.phrase(), white(0.92)).on_click(cx.listener(|this, _, _, cx| {
+                        this.recipe.output = None;
+                        cx.notify();
+                    })));
+                }
+                None => line = line.child(word("Just".into(), 0.6)),
+            }
+            let (doing, not): (Vec<Action>, Vec<Action>) = r
+                .actions
+                .iter()
+                .partition(|a| a.conflict(r.output).is_none() && self.media().any(|m| a.fits(m)));
+            // A comma sits against the word before it.
+            let comma = || div().ml(px(-5.0)).text_color(white(0.5)).child(",");
+            for (i, a) in doing.iter().enumerate() {
+                let a = *a;
+                if i > 0 || output.is_some() {
+                    line = line.child(comma());
+                }
+                line = line.child(
+                    phrase(format!("ph-{}", a.id()), a.phrase().into(), white(0.92))
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_action(a, cx))),
+                );
+            }
+            // What Level voices brings along, said too.
+            for a in self.implied() {
+                line = line.child(comma()).child(word(a.phrase().into(), 0.6));
+            }
+            // Asked for, but not with this output: said, in amber, never
+            // dropped quietly.
+            for a in not {
+                let why = a.conflict(r.output).unwrap_or("not for these files");
+                line = line.child(
+                    phrase(format!("ph-no-{}", a.id()), format!("(no {}: {why})", a.label().to_lowercase()), warn)
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_action(a, cx))),
+                );
+            }
+            if output.is_some() {
+                let figure = match self.guess(r) {
+                    Guess::Bytes(b) => Some(format!("→ ≈ {}", media::human_size(b))),
+                    Guess::Weighing => Some("→ weighing…".into()),
+                    Guess::Unknown => None,
+                };
+                if let Some(f) = figure {
+                    let mut font = gpui::font(FONT);
+                    font.features = gpui::FontFeatures(Arc::new(vec![("tnum".into(), 1)]));
+                    line = line.child(div().font(font).text_color(accent).child(f));
+                }
+            }
+            for (i, e) in r.extras.iter().enumerate() {
+                let e = *e;
+                let bad = e.conflict(r.output).is_some();
+                let lead = if i == 0 && output.is_some() { "· +" } else if i == 0 { "" } else { "+" };
+                if !lead.is_empty() {
+                    line = line.child(word(lead.into(), 0.5));
+                }
+                line = line.child(
+                    phrase(format!("ph-{}", e.id()), e.label().into(), if bad { warn } else { white(0.85) })
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_extra(e, cx))),
+                );
+            }
+            let total = self.media().count();
+            let fit = self.media().filter(|m| r.fits(m)).count();
+            if r.output != Some(Output::Join) && fit < total {
+                line = line.child(word(format!("· {fit} of {total} files"), 0.45));
+            }
+        }
+        let hint = match self.hover_hint() {
+            Some((text, bad)) => div().text_color(if bad { warn } else { white(0.5) }).child(text),
+            None => div(),
+        };
         let pill = |id: &'static str, text: String, strong: bool| {
             div()
                 .id(id)
-                .h(px(34.0))
+                .h(px(32.0))
                 .px_5()
-                .rounded(px(17.0))
+                .rounded(px(16.0))
                 .flex()
                 .items_center()
                 .text_size(px(13.0))
@@ -2280,34 +3569,39 @@ impl Studio {
                 .border_1()
                 .border_color(if strong { accent.opacity(0.8) } else { white(0.1) })
                 .hover(|s| s.bg(white(0.1)))
-                .occlude()
                 .cursor_pointer()
                 .child(text)
         };
-        let mut row = div()
-            .flex()
-            .justify_center()
-            .gap_3()
-            .opacity(shown)
-            .child(pill("start", start_label, true).on_click(cx.listener(|this, _, _, cx| this.start(cx))));
-        if verb.plan().is_some() {
-            row = row.child(
-                pill("compare", "Compare quality".into(), false)
-                    .on_click(cx.listener(|this, _, _, cx| this.open_compare(cx))),
-            );
+        let mut pills = div().h(px(32.0)).flex().justify_center().gap_3();
+        if self.runnable() {
+            pills = pills.child(pill("start", "Start".into(), true).on_click(cx.listener(|this, _, _, cx| this.start(cx))));
+            if self.comparable() {
+                pills = pills.child(
+                    pill("compare", "Compare quality".into(), false)
+                        .on_click(cx.listener(|this, _, _, cx| this.open_compare(cx))),
+                );
+            }
         }
         let name = self.name_line(accent, cx);
+        // Between the columns, and growing up from just above the filmstrip,
+        // so however long it gets it never lands on the strip.
+        let gap = 2.0 * (RADIUS + 70.0) - 28.0;
+        let (w, h) = self.viewport;
+        let _ = by;
         Some(
             div()
                 .absolute()
-                .left(px(bx - 300.0))
-                .top(px(by + RADIUS + 28.0))
-                .w(px(600.0))
+                .left(px(bx - gap / 2.0))
+                .bottom(px(h - (strip_top(w, h) - 14.0)))
+                .w(px(gap))
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap_2()
-                .child(row.relative().left_0().top_0())
+                .gap(px(6.0))
+                .opacity(shown)
+                .child(line)
+                .child(div().h(px(16.0)).max_w(px(gap)).truncate().text_size(px(12.0)).child(hint))
+                .child(pills)
                 .children(name)
                 .into_any_element(),
         )
@@ -2317,7 +3611,7 @@ impl Studio {
     fn name_line(&self, accent: Hsla, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let (_, _, out) = self.naming_target()?;
         let ext = out.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-        let small = |t: String, a: f32| div().text_size(px(12.0)).text_color(white(a)).child(t);
+        let small = |t: String, a: f32| div().text_size(px(11.5)).text_color(white(a)).child(t);
         let line = div().id("name").flex().items_center().gap_1().occlude();
         Some(match &self.naming {
             None => {
@@ -2326,10 +3620,10 @@ impl Studio {
                     .child(small("saves as".into(), 0.3))
                     .child(
                         div()
-                            .max_w(px(420.0))
+                            .max_w(px(300.0))
                             .truncate()
-                            .text_size(px(12.0))
-                            .text_color(white(0.6))
+                            .text_size(px(11.5))
+                            .text_color(white(0.5))
                             .hover(|s| s.text_color(white(0.95)))
                             .child(format!("{stem}{ext}")),
                     )
@@ -2372,7 +3666,7 @@ impl Studio {
         if video && self.strip.is_empty() {
             return None;
         }
-        let tk = ease_out(self.theatre_k);
+        let tk = self.theatre_k.value.max(0.0);
         let (x0, y, width) = self.strip_geometry();
         let strip_h = if video { CELL.1 } else { 0.0 };
         let wave_h = match (&self.envelope, video) {
@@ -2384,10 +3678,14 @@ impl Studio {
         let total_h = strip_h + gap + wave_h;
         let duration = m.duration.max(0.001);
         let (start, end) = self.cut();
+        // Where the pointer finds the handles: where they really are.
         let a = (start / duration) as f32 * width;
         let b = (end / duration) as f32 * width;
+        // Where they're drawn: the same, but carried on a moment after a
+        // drag is let go.
+        let at = |s: &Spring| (s.value as f64 / duration).clamp(0.0, 1.0) as f32 * width;
+        let (da, db, head) = (at(&self.drawn[0]), at(&self.drawn[1]), at(&self.drawn[2]));
         let accent = hsla(self.hue, 0.75, 0.68, 1.0);
-        let head = (self.playhead / duration) as f32 * width;
 
         let mut body = div().relative().w(px(width)).h(px(total_h)).flex().flex_col().gap(px(gap));
         if video {
@@ -2416,15 +3714,15 @@ impl Studio {
                     .overflow_hidden()
                     .flex()
                     .children(cells)
-                    .child(veil(0.0, a))
-                    .child(veil(b, width - b)),
+                    .child(veil(0.0, da))
+                    .child(veil(db, width - db)),
             );
         }
         if let Some(env) = self.envelope.clone()
             && wave_h > 1.0
         {
             let playing = self.player.is_some();
-            let playhead = (tk > 0.01).then_some(self.playhead);
+            let playhead = (tk > 0.01).then_some(self.drawn[2].value as f64);
             let cut = (start, end);
             let cache = self.wave_cache.clone();
             let memo = self.wave_memo.clone();
@@ -2456,14 +3754,43 @@ impl Studio {
                 .rounded(px(2.0))
                 .bg(accent)
         };
+        // Along the top of the waveform: where the recording itself clips
+        // (dim red), and where what was heard went over (bright).
+        let wave_top = strip_h + gap;
+        let clip_marks = (wave_h > 1.0).then(|| {
+            let clips = self.clips.as_ref().map(|(_, c)| c.clone()).unwrap_or_default();
+            let overs = self.overs.clone();
+            canvas(|_, _, _| {}, move |bounds, _, window, _| {
+                let (x0, y0) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let mut last = f32::NEG_INFINITY;
+                for &t in clips.iter() {
+                    let x = x0 + (t / duration) as f32 * width;
+                    if x - last >= 2.0 {
+                        window.paint_quad(gpui::fill(Bounds::new(point(px(x), px(y0)), size(px(1.5), px(6.0))), hsla(0.0, 0.8, 0.5, 0.75)));
+                        last = x;
+                    }
+                }
+                for &t in &overs {
+                    let x = x0 + (t / duration) as f32 * width;
+                    window.paint_quad(gpui::fill(Bounds::new(point(px(x - 2.0), px(y0 - 2.0)), size(px(5.0), px(12.0))), hsla(0.0, 0.95, 0.55, 0.25)));
+                    window.paint_quad(gpui::fill(Bounds::new(point(px(x - 0.75), px(y0)), size(px(2.0), px(9.0))), hsla(0.0, 1.0, 0.62, 1.0)));
+                }
+            })
+            .absolute()
+            .left_0()
+            .top(px(wave_top))
+            .w(px(width))
+            .h(px(12.0))
+        });
         let body = body
+            .children(clip_marks)
             // The kept part's outline.
             .child(
                 div()
                     .absolute()
                     .top(px(-1.0))
-                    .left(px(a))
-                    .w(px((b - a).max(0.0)))
+                    .left(px(da))
+                    .w(px((db - da).max(0.0)))
                     .h(px(total_h + 2.0))
                     .border_t_1()
                     .border_b_1()
@@ -2482,8 +3809,8 @@ impl Studio {
                         .opacity(tk),
                 )
             })
-            .child(handle(a))
-            .child(handle(b))
+            .child(handle(da))
+            .child(handle(db))
             .id("timeline")
             .occlude()
             // Anything that blocks what's beneath it must take dropped files too.
@@ -2535,6 +3862,55 @@ impl Studio {
                 }))
                 .child("whole")
         });
+        // In the theatre, the meter: left and right, beside the timeline,
+        // on a −48..0 dB scale. Teal, amber from −9 dB, red from −1.5 (too
+        // loud); a held peak line above each; ticks at −24, −12, −6.
+        let meter = (tk > 0.3 && m.has_audio).then(|| {
+            let (vu, hold) = (self.vu, [self.vu_hold[0].0, self.vu_hold[1].0]);
+            let over = self.over_at.is_some_and(|a| a.elapsed() < Duration::from_millis(700));
+            let mh = total_h.max(40.0);
+            canvas(|_, _, _| {}, move |bounds, _, window, _| {
+                let (x0, y0) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+                let y_of = |v: f32| y0 + mh * (1.0 - v);
+                let db = |d: f32| (d + 48.0) / 48.0;
+                let quad = |window: &mut Window, x: f32, y: f32, w: f32, h: f32, c: Hsla| {
+                    if h > 0.0 {
+                        window.paint_quad(gpui::fill(Bounds::new(point(px(x), px(y)), size(px(w), px(h))), c).corner_radii(px(1.0)));
+                    }
+                };
+                for c in 0..2 {
+                    let x = x0 + c as f32 * 7.0;
+                    quad(window, x, y0, 5.0, mh, white(0.05));
+                    // The bar, in its zones.
+                    for (from, to, colour) in [
+                        (0.0, db(-9.0), hsla(0.47, 0.75, 0.55, 0.95)),
+                        (db(-9.0), db(-1.5), hsla(0.12, 0.9, 0.58, 0.95)),
+                        (db(-1.5), 1.0, hsla(0.0, 0.95, 0.58, 1.0)),
+                    ] {
+                        let top = vu[c].min(to);
+                        if top > from {
+                            quad(window, x, y_of(top), 5.0, y_of(from) - y_of(top), colour);
+                        }
+                    }
+                    if hold[c] > 0.01 {
+                        let colour = if hold[c] >= db(-1.5) { hsla(0.0, 1.0, 0.65, 1.0) } else { white(0.85) };
+                        quad(window, x, y_of(hold[c]) - 1.0, 5.0, 1.5, colour);
+                    }
+                }
+                for d in [-24.0, -12.0, -6.0] {
+                    quad(window, x0 - 3.0, y_of(db(d)), 2.0, 1.0, white(0.3));
+                }
+                // The ceiling, and a lamp over it that lights when it's hit.
+                quad(window, x0 - 3.0, y_of(db(-1.5)), 17.0, 1.0, hsla(0.0, 0.9, 0.6, 0.6));
+                quad(window, x0, y0 - 9.0, 12.0, 4.0, if over { hsla(0.0, 1.0, 0.6, 1.0) } else { white(0.08) });
+            })
+            .absolute()
+            .left(px(x0 + width + 16.0))
+            .top(px(y))
+            .w(px(14.0))
+            .h(px(mh))
+            .opacity(tk.min(1.0))
+        });
         // Over the video: a dark wash behind the timeline, so it reads.
         let scrim = (tk > 0.0 && video).then(|| {
             div()
@@ -2557,6 +3933,7 @@ impl Studio {
                 .left_0()
                 .size_full()
                 .children(scrim)
+                .children(meter)
                 .child(
                     div()
                         .absolute()
@@ -2662,12 +4039,11 @@ impl Studio {
         let y0 = 150.0;
         let split = c.split * cw;
         let accent = hsla(self.hue, 0.75, 0.7, 1.0);
-        let original = self.media().find(|m| c.verb.fits(m));
+        let original = c.key.output.and_then(|o| self.media().find(|m| o.fits(m)));
         let before_label = original.map(|m| format!("original · {}", media::human_size(m.size))).unwrap_or_default();
-        let estimate = self.verb_entry(c.verb).and_then(|(_, _, e)| e);
-        let after_label = match estimate {
-            Some(b) => format!("{} · ≈ {}", c.verb.label(), media::human_size(b)),
-            None => c.verb.label().to_string(),
+        let after_label = match self.guess(&self.recipe) {
+            Guess::Bytes(b) => format!("{} · ≈ {}", self.recipe.label(), media::human_size(b)),
+            _ => self.recipe.label(),
         };
         let body: gpui::AnyElement = match (&c.before, &c.after, &c.error) {
             (_, _, Some(e)) => div()
@@ -2769,17 +4145,326 @@ impl Studio {
             .into_any_element()
     }
 
-    fn corner_buttons(&self, w: f32, shown: f32, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
-        let mut out = vec![
-            // Drag the window by its top edge.
+    /// Under a recording's waveform in the theatre: the sound actions as a
+    /// row of pills (heard at once while it plays), and the EQ: a curve with
+    /// a point per band. Drag a point (it turns the EQ on); scroll on it for
+    /// a wider or narrower band; double-click to flatten it.
+    fn sound_desk(&self, w: f32, h: f32, tk: f32, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let m = self.single_timed().filter(|m| m.has_audio && m.kind != Kind::Image)?;
+        let video = m.kind == Kind::Video;
+        let accent = hsla(self.hue, 0.7, 0.68, 1.0);
+        if video && !self.sound_open {
+            // Closed: just its switch, above the timeline's right end.
+            let (_, strip_y, _) = theatre_strip(w, h);
+            return Some(
+                div()
+                    .id("sound-open")
+                    .absolute()
+                    .right(px(40.0))
+                    .top(px(strip_y - 40.0))
+                    .h(px(26.0))
+                    .px_3()
+                    .rounded(px(13.0))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .bg(hsla(0.0, 0.0, 0.04, 0.7))
+                    .border_1()
+                    .border_color(white(0.14))
+                    .text_size(px(11.5))
+                    .text_color(white(0.75))
+                    .opacity(tk)
+                    .occlude()
+                    // Anything that blocks what's beneath it must take dropped files too.
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_files(paths.paths().to_vec(), cx)))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(accent.opacity(0.8)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sound_open = true;
+                        cx.notify();
+                    }))
+                    .child("♪ Sound")
+                    .child(div().text_color(white(0.35)).child("S"))
+                    .into_any_element(),
+            );
+        }
+        let (desk_y, (ex, ey, ew, eh)) = self.desk_geometry();
+        let accent = hsla(self.hue, 0.7, 0.68, 1.0);
+        let active = self.recipe.active(m);
+        let actions: Vec<Action> =
+            [Action::LevelVoices, Action::Normalise, Action::CleanUp, Action::RemoveHum, Action::BothEars, Action::Eq]
+                .into_iter()
+                .filter(|a| (*a != Action::BothEars || self.offered(*a)) && a.available())
+                .collect();
+        let implied = self.implied();
+        let mut row = div().absolute().left_0().top(px(desk_y)).w(px(w)).flex().justify_center().gap_2();
+        for a in actions {
+            let auto = implied.contains(&a);
+            let on = active.contains(&a) || auto;
+            let wanted = self.recipe.actions.contains(&a);
+            let why = a.conflict(self.recipe.output_for(m));
+            let detail: Option<String> = match a {
+                _ if auto => Some("with Level".into()),
+                Action::LevelVoices if !on => None,
+                Action::LevelVoices => Some(match (self.level_plan(), &self.level_busy) {
+                    (Some(p), _) if p.useful() => format!("{} voices · up to +{:.0} dB", p.levels.len(), p.max_boost),
+                    (Some(_), _) => "one voice: evened out".into(),
+                    (None, Some(_)) => "listening…".into(),
+                    (None, None) if crate::level::model().is_none() => {
+                        format!("fetches {} when made", crate::level::MODEL_SIZE)
+                    }
+                    (None, None) => "…".into(),
+                }),
+                Action::Normalise => Some(format!("{:.0} LUFS", sound::target_lufs(self.recipe.output_for(m)))),
+                Action::RemoveHum => Some(format!("{} Hz", self.mains())),
+                _ => None,
+            };
+            let mut pill = div()
+                .id(SharedString::from(format!("desk-{}", a.id())))
+                .h(px(28.0))
+                .px_3()
+                .rounded(px(14.0))
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(px(12.0))
+                .bg(if on { accent.opacity(0.18) } else { white(0.04) })
+                .border_1()
+                .border_color(if on { accent.opacity(0.8) } else { white(0.1) })
+                .text_color(if why.is_some() && wanted { hsla(0.1, 0.8, 0.65, 1.0) } else if on { white(0.95) } else { white(0.6) })
+                .occlude()
+                // Anything that blocks what's beneath it must take dropped files too.
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_files(paths.paths().to_vec(), cx)))
+                .cursor_pointer()
+                .hover(|s| s.border_color(white(0.35)))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_action(a, cx)))
+                .child(div().text_color(white(0.45)).child(a.glyph()))
+                .child(a.label());
+            if let Some(d) = detail {
+                let hum = a == Action::RemoveHum;
+                pill = pill.child(
+                    div()
+                        .id(SharedString::from(format!("desk-detail-{}", a.id())))
+                        .px_1()
+                        .rounded(px(5.0))
+                        .text_size(px(10.5))
+                        .text_color(white(0.5))
+                        .when(hum, |d| {
+                            // 50 ↔ 60 Hz.
+                            d.bg(white(0.06)).hover(|s| s.text_color(white(0.9))).on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.recipe.sound.mains = Some(if this.mains() == 50 { 60 } else { 50 });
+                                cx.notify();
+                            }))
+                        })
+                        .child(d),
+                );
+            }
+            row = row.child(pill);
+        }
+
+        // --- the EQ ---
+        let eq = self.recipe.sound.eq;
+        let eq_on = active.contains(&Action::Eq);
+        let y_of = move |g: f32| ey + eh / 2.0 - g / EQ_RANGE * (eh / 2.0 - EQ_PAD);
+        let x_of = move |f: f32| ex + ew * eq_u(f);
+        let curve = canvas(|_, _, _| {}, move |_, _, window, _| {
+            let strength = if eq_on { 1.0 } else { 0.45 };
+            // The frame, faint lines at 100 Hz, 1 kHz, 10 kHz and at 0 dB.
+            window.paint_quad(
+                gpui::fill(Bounds::new(point(px(ex), px(ey)), size(px(ew), px(eh))), hsla(0.0, 0.0, 1.0, 0.025)).corner_radii(px(10.0)),
+            );
+            for f in [100.0, 1000.0, 10_000.0] {
+                window.paint_quad(gpui::fill(Bounds::new(point(px(x_of(f)), px(ey + 4.0)), size(px(1.0), px(eh - 8.0))), white(0.05)));
+            }
+            window.paint_quad(gpui::fill(Bounds::new(point(px(ex + 6.0), px(y_of(0.0))), size(px(ew - 12.0), px(1.0))), white(0.08)));
+            let steps = (ew / 3.0) as usize;
+            let at = |i: usize| ex + ew * i as f32 / steps as f32;
+            // Each band's own hump, softly filled in its colour.
+            for (b, &(hh, ss, ll)) in eq.bands.iter().zip(&EQ_HUES) {
+                if b.gain.abs() < 0.05 {
+                    continue;
+                }
+                let c = b.coeffs(48_000.0);
+                let mut fill = gpui::PathBuilder::fill();
+                fill.move_to(point(px(ex), px(y_of(0.0))));
+                for i in 0..=steps {
+                    let f = eq_freq(i as f32 / steps as f32);
+                    fill.line_to(point(px(at(i)), px(y_of(c.response_db(f, 48_000.0).clamp(-EQ_RANGE, EQ_RANGE)))));
+                }
+                fill.line_to(point(px(ex + ew), px(y_of(0.0))));
+                fill.close();
+                if let Ok(path) = fill.build() {
+                    window.paint_path(path, hsla(hh, ss, ll, 0.16 * strength));
+                }
+            }
+            // The whole curve, glowing.
+            let points: Vec<_> = (0..=steps)
+                .map(|i| point(px(at(i)), px(y_of(eq.response_db(eq_freq(i as f32 / steps as f32)).clamp(-EQ_RANGE, EQ_RANGE)))))
+                .collect();
+            for (width, alpha) in [(7.0, 0.06), (3.5, 0.16), (1.6, 0.9)] {
+                let mut line = gpui::PathBuilder::stroke(px(width));
+                line.move_to(points[0]);
+                for p in &points[1..] {
+                    line.line_to(*p);
+                }
+                if let Ok(path) = line.build() {
+                    window.paint_path(path, hsla(0.0, 0.0, 0.97, alpha * strength));
+                }
+            }
+        })
+        .absolute()
+        .size_full();
+
+        let mut out = Vec::new();
+        if video {
+            // Over the picture: a dark glass panel to hold it, and a way to
+            // close it.
+            out.push(
+                div()
+                    .id("sound-panel")
+                    .absolute()
+                    .left(px(ex - 24.0))
+                    .top(px(desk_y - 16.0))
+                    .w(px(ew + 48.0))
+                    .h(px(ey + eh + 30.0 - (desk_y - 16.0)))
+                    .rounded(px(18.0))
+                    .bg(hsla(0.0, 0.0, 0.03, 0.82 * tk))
+                    .border_1()
+                    .border_color(white(0.08 * tk))
+                    .occlude()
+                    // Anything that blocks what's beneath it must take dropped files too.
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_files(paths.paths().to_vec(), cx)))
+                    .child(
+                        div()
+                            .id("sound-close")
+                            .absolute()
+                            .top(px(8.0))
+                            .right(px(12.0))
+                            .px_1()
+                            .text_size(px(13.0))
+                            .text_color(white(0.35))
+                            .hover(|s| s.text_color(white(0.9)))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sound_open = false;
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    )
+                    .into_any_element(),
+            );
+        }
+        out.push(div().absolute().size_full().opacity(tk).child(row).child(curve).into_any_element());
+        // The frequency marks under it.
+        let mut marks = div().absolute().left(px(ex)).top(px(ey + eh + 4.0)).w(px(ew)).h(px(14.0)).opacity(tk);
+        for (f, label) in [(100.0, "100"), (1000.0, "1k"), (10_000.0, "10k")] {
+            marks = marks.child(
+                div().absolute().left(px(x_of(f) - ex - 20.0)).w(px(40.0)).text_center().text_size(px(10.0)).text_color(white(0.28)).child(label),
+            );
+        }
+        out.push(marks.into_any_element());
+        // The points.
+        for (i, b) in eq.bands.iter().enumerate() {
+            let (hh, ss, ll) = EQ_HUES[i];
+            let colour = hsla(hh, ss, ll, 1.0);
+            let hot = self.eq_drag == Some(i) || self.eq_hover == Some(i);
+            let r = if hot { 8.0 } else { 6.0 };
+            let (x, y) = (x_of(b.freq), y_of(b.gain));
+            out.push(
+                div()
+                    .id(("eq-point", i))
+                    .absolute()
+                    .left(px(x - r - 6.0))
+                    .top(px(y - r - 6.0))
+                    .size(px(2.0 * r + 12.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(tk)
+                    .occlude()
+                    // Anything that blocks what's beneath it must take dropped files too.
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_files(paths.paths().to_vec(), cx)))
+                    .cursor_pointer()
+                    .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                        this.eq_hover = if *over { Some(i) } else { this.eq_hover.filter(|h| *h != i) };
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            this.eq_drag = Some(i);
+                            this.recipe.actions.insert(Action::Eq);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                        if ev.click_count() >= 2 {
+                            this.recipe.sound.eq.bands[i].gain = 0.0;
+                            cx.notify();
+                        }
+                    }))
+                    .on_scroll_wheel(cx.listener(move |this, ev: &gpui::ScrollWheelEvent, _, cx| {
+                        let dy = f32::from(ev.delta.pixel_delta(px(20.0)).y);
+                        let b = &mut this.recipe.sound.eq.bands[i];
+                        b.q = (b.q * (1.0 + dy * 0.01)).clamp(0.3, 8.0);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .size(px(2.0 * r))
+                            .rounded_full()
+                            .bg(hsla(0.0, 0.0, 0.06, 0.9))
+                            .border_2()
+                            .border_color(colour.opacity(if eq_on { 1.0 } else { 0.55 })),
+                    )
+                    .into_any_element(),
+            );
+            if hot {
+                let words = format!(
+                    "{} · {:+.1} dB · {}",
+                    if b.freq >= 1000.0 { format!("{:.1} kHz", b.freq / 1000.0) } else { format!("{:.0} Hz", b.freq) },
+                    b.gain,
+                    match b.shape {
+                        sound::Shape::LowShelf => "low shelf".to_string(),
+                        sound::Shape::HighShelf => "high shelf".to_string(),
+                        _ => format!("width {:.1}", b.q),
+                    }
+                );
+                out.push(
+                    div()
+                        .absolute()
+                        .left(px(x - 90.0))
+                        .top(px(y - r - 26.0))
+                        .w(px(180.0))
+                        .text_center()
+                        .text_size(px(10.5))
+                        .text_color(white(0.75 * tk))
+                        .child(words)
+                        .into_any_element(),
+                );
+            }
+        }
+        // How to use it, quietly.
+        out.push(
             div()
                 .absolute()
-                .top_0()
-                .left_0()
-                .w(px(w))
-                .h(px(40.0))
-                .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+                .left(px(ex))
+                .top(px(ey + eh + 4.0))
+                .w(px(ew))
+                .flex()
+                .justify_end()
+                .text_size(px(10.0))
+                .text_color(white(0.25 * tk))
+                .child(if eq_on { "drag a point · scroll: wider / narrower · double-click: flat" } else { "EQ · drag a point to shape the sound" })
                 .into_any_element(),
+        );
+        Some(div().absolute().size_full().children(out).into_any_element())
+    }
+
+    fn corner_buttons(&self, shown: f32, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let mut out = vec![
             div()
                 .id("close")
                 .absolute()
@@ -2837,9 +4522,9 @@ impl Studio {
                 State::Running(Some(p)) => (format!("{} · {:.0}%", task.action.label(), p * 100.0), white(0.7)),
                 State::Running(None) => (format!("{}…", task.action.label()), white(0.7)),
                 State::Done(out) => {
-                    if matches!(task.action, Action::Send(_)) {
+                    if matches!(task.action, Job::Send(_)) {
                         let to = match &task.action {
-                            Action::Send(s) => s.dest.name.clone(),
+                            Job::Send(s) => s.dest.name.clone(),
                             _ => String::new(),
                         };
                         let more = if task.link.is_some() { " · link copied · click to open" } else { "" };
@@ -2869,6 +4554,7 @@ impl Studio {
                     opacity: 1.0,
                     flow: t * (1.0 + 2.0 * running as u8 as f32) + i as f32,
                     t: t + i as f32,
+                    marks: None,
                 };
                 paint::bubble(window, cx_, cy_, 8.5, look, &cache);
             })
