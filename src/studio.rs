@@ -799,6 +799,15 @@ impl Studio {
         self.files.iter().filter_map(|f| f.media.as_ref()?.as_ref().ok())
     }
 
+    /// With several files, the one chosen in the tray: the columns offer
+    /// what fits it (and keep what's already chosen). None with one file.
+    fn in_view(&self) -> Option<&Media> {
+        if self.files.len() < 2 {
+            return None;
+        }
+        self.files.get(self.focus)?.media.as_ref()?.as_ref().ok()
+    }
+
     /// The chosen file, if it's a video or a recording (something with a
     /// timeline).
     fn single_timed(&self) -> Option<&Media> {
@@ -2987,6 +2996,11 @@ impl Studio {
             .into_iter()
             .map(|o| if matches!(o, Output::Sound(_)) { Output::Sound(self.sound_format()) } else { o })
             .filter(|&o| self.output_applies(o))
+            .filter(|&o| {
+                o == Output::Join
+                    || self.recipe.output.map(Output::slot) == Some(o.slot())
+                    || self.in_view().is_none_or(|m| o.fits(m))
+            })
             .collect();
         // The usual favourites, when nothing's been used lately.
         const USUAL: [&str; 12] =
@@ -3005,7 +3019,11 @@ impl Studio {
 
     fn shown_actions(&self) -> (Vec<Action>, bool, usize) {
         let all: Vec<Action> =
-            recipe::ACTIONS.into_iter().filter(|a| self.media().any(|m| a.fits(m)) && self.offered(*a)).collect();
+            recipe::ACTIONS
+                .into_iter()
+                .filter(|a| self.media().any(|m| a.fits(m)) && self.offered(*a))
+                .filter(|a| self.recipe.actions.contains(a) || self.in_view().is_none_or(|m| a.fits(m)))
+                .collect();
         let (shown, more) = Self::pick(&all, self.more[1], self.column_room(), |a| {
             (
                 self.recipe.actions.contains(&a),
@@ -3260,7 +3278,11 @@ impl Studio {
             out.push(self.more_droplet(0, open, hidden, order, slot, t, shown, cx));
         }
         // also: side files, quieter, as chips.
-        let extras: Vec<Extra> = recipe::EXTRAS.into_iter().filter(|e| self.media().any(|m| e.fits(m))).collect();
+        let extras: Vec<Extra> = recipe::EXTRAS
+            .into_iter()
+            .filter(|e| self.media().any(|m| e.fits(m)))
+            .filter(|e| self.recipe.extras.contains(e) || self.in_view().is_none_or(|m| e.fits(m)))
+            .collect();
         if !extras.is_empty() && !outputs.is_empty() {
             let y = top + row as f32 * SLOT_STEP + 4.0;
             let mut chips = div()
