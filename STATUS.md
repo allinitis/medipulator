@@ -284,6 +284,16 @@ The user's brief: the old columns mixed outputs, content changes and side files,
 
 **Not done / to decide:** README still describes "For… / Into…" (wait until the screen is settled, then new screenshots). The "more" droplet opens downwards and could cover the filmstrip if a column ever has many items (phase 2/3 will add ~11 actions). The bubble's grow/shrink doesn't apply in the compare/card view.
 
+## A/B with C (13 Dec, NOT yet seen live)
+
+The brief's last open item: Compare quality should compare the whole recipe, so Level voices can be heard as an A/B.
+- **In the theatre:** C switches between the original sound and the sound as it will be made, while it plays. Live playback already runs every sound action (Level voices' curve, Normalise's lift, Clean up, Remove hum, Both ears, EQ), so no sample is needed. Switching Clean up restarts the decoder at the playhead, so there's a tiny gap.
+- **In Compare quality:** Space plays the cut and C switches; the panel's hint says so. The picture side compares the sample, which is now made with the whole recipe, picture actions included (Level voices is still left out of samples: it's heard here instead).
+- **The A/B pill** ("A original | B as made  C") shows which is playing, and clicking it switches too. It appears while playing whenever the recipe changes the sound: above the timeline's left end in the theatre, under the panel in Compare. Leaving both puts it back to B.
+- Outside these, C still opens Compare quality.
+
+**What to look at:** the interview with Level voices: theatre, Space, then C back and forth. The quiet voice should drop away on A.
+
 ## Phase 3: picture actions (13 Dec, NOT yet seen live)
 
 Committed and pushed before this phase as c961256 (phases 1–2, the meter, the layout fixes); CI green on all three systems.

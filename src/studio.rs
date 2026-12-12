@@ -258,6 +258,8 @@ pub struct Studio {
     frame_drag: Option<(gpui::Point<Pixels>, (f32, f32), (f32, f32))>,
     /// The last press on the frame moved it (so letting go doesn't play).
     frame_moved: bool,
+    /// A/B: playing the original sound (C switches), not as it'll be made.
+    ab_original: bool,
     eq_hover: Option<usize>,
     /// Over a video in the theatre: the sound panel is open (S).
     sound_open: bool,
@@ -415,6 +417,7 @@ impl Studio {
             level_busy: None,
             frame_drag: None,
             frame_moved: false,
+            ab_original: false,
             vu: [0.0; 2],
             vu_hold: [(0.0, Instant::now()); 2],
             over_at: None,
@@ -1531,6 +1534,9 @@ impl Studio {
     /// filter to decode through (Clean up).
     fn sound_fx(&self) -> (sound::Fx, Option<String>) {
         let Some(m) = self.single_timed() else { return Default::default() };
+        if self.ab_original {
+            return Default::default();
+        }
         let mut active = self.recipe.active(m);
         active.extend(self.implied());
         let found = self.found().unwrap_or_default();
@@ -1564,7 +1570,63 @@ impl Studio {
 
     /// Keeps playback's sound in step with the recipe: live effects change
     /// at once; Clean up starts the sound again from where it is.
+    /// Something in the recipe changes the sound (so A/B means something).
+    fn changes_sound(&self) -> bool {
+        self.single_timed().is_some_and(|m| m.has_audio && self.recipe.active(m).iter().any(|a| a.is_sound()))
+    }
+
+    /// The A/B pill: which sound is playing; click (or C) to switch.
+    fn ab_pill(&self, x: f32, y: f32, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.changes_sound() || (self.player.is_none() && !self.ab_original) {
+            return None;
+        }
+        let accent = hsla(self.hue, 0.75, 0.68, 1.0);
+        let side = |letter: &'static str, words: &'static str, lit: bool| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(9.0))
+                .h(px(22.0))
+                .rounded(px(11.0))
+                .bg(if lit { accent.opacity(0.32) } else { white(0.0) })
+                .text_color(if lit { white(0.95) } else { white(0.45) })
+                .child(div().text_size(px(11.0)).font_weight(gpui::FontWeight::BOLD).child(letter))
+                .child(div().text_size(px(11.5)).child(words))
+        };
+        Some(
+            div()
+                .id("ab")
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .p(px(2.0))
+                .rounded(px(13.0))
+                .bg(hsla(0.0, 0.0, 0.03, 0.75))
+                .border_1()
+                .border_color(white(0.1))
+                .cursor_pointer()
+                .occlude()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.ab_original = !this.ab_original;
+                    cx.notify();
+                }))
+                .child(side("A", "original", self.ab_original))
+                .child(side("B", "as made", !self.ab_original))
+                .child(div().px(px(7.0)).text_size(px(11.0)).text_color(white(0.4)).child("C"))
+                .into_any_element(),
+        )
+    }
+
     fn sync_sound(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // A/B belongs to the theatre and the comparison.
+        if !self.theatre && self.compare.is_none() {
+            self.ab_original = false;
+        }
         self.want_level_plan(cx);
         self.step_meter();
         let (fx, decode) = self.sound_fx();
@@ -2278,6 +2340,7 @@ impl Studio {
                 "s" if self.single_timed().is_some_and(|m| m.kind == Kind::Video && m.has_audio) => {
                     self.sound_open = !self.sound_open
                 }
+                "c" if self.changes_sound() => self.ab_original = !self.ab_original,
                 "left" => self.seek(self.playhead - if shift { 5.0 } else { 1.0 }),
                 "right" => self.seek(self.playhead + if shift { 5.0 } else { 1.0 }),
                 "home" => self.seek(start),
@@ -2321,6 +2384,10 @@ impl Studio {
             }
             "enter" => self.start(cx),
             "z" if self.compare.is_some() => self.toggle_compare_view(cx),
+            // In the comparison, the sound both ways: Space plays the cut,
+            // C switches.
+            "space" if self.compare.is_some() && self.changes_sound() => self.toggle_play(window),
+            "c" if self.compare.is_some() && self.changes_sound() => self.ab_original = !self.ab_original,
             "c" if self.comparable() && self.compare.is_none() => self.open_compare(cx),
             "backspace" | "delete" => self.clear(cx),
             "o" if ev.keystroke.modifiers.control => self.choose_files(ev.keystroke.modifiers.shift, cx),
@@ -4025,6 +4092,7 @@ impl Studio {
                 .size_full()
                 .children(scrim)
                 .children(meter)
+                .children(if tk > 0.5 { self.ab_pill(x0, y - 34.0, cx) } else { None })
                 .child(
                     div()
                         .absolute()
@@ -4284,9 +4352,11 @@ impl Studio {
                 .child("making a sample…")
                 .into_any_element(),
         };
-        let view_label = match c.view {
-            View::Whole => "whole frame · Z for 100%",
-            View::Actual => "close up, 1:1 as it will be watched · Z for whole frame",
+        let view_label = match (c.view, self.changes_sound()) {
+            (View::Whole, false) => "whole frame · Z for 100%",
+            (View::Actual, false) => "close up, 1:1 as it will be watched · Z for whole frame",
+            (View::Whole, true) => "whole frame · Z for 100% · Space plays the sound, C switches original / as made",
+            (View::Actual, true) => "close up, 1:1 · Z for whole frame · Space plays the sound, C switches original / as made",
         };
         div()
             .absolute()
@@ -4346,6 +4416,7 @@ impl Studio {
                             ),
                     ),
             )
+            .children(self.ab_pill(0.0, 6.0, cx).map(|p| div().relative().child(p)))
             .into_any_element()
     }
 
