@@ -31,6 +31,7 @@ mod sound;
 mod speech;
 mod spring;
 mod studio;
+mod update;
 mod verbs;
 mod wave;
 
@@ -62,11 +63,12 @@ Actions alone make the file's own kind (a video stays an MP4).
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if !matches!(args.first().map(String::as_str), Some("install" | "install-nautilus")) {
+    if !matches!(args.first().map(String::as_str), Some("install" | "install-nautilus" | "keygen" | "sign" | "verify")) {
         desktop::refresh();
         hw::warm_up();
         spring::watch_motion_setting();
     }
+    update::tidy();
     match args.first().map(String::as_str) {
         Some("install" | "install-nautilus") => {
             if let Err(e) = desktop::install() {
@@ -75,6 +77,38 @@ fn main() {
             }
         }
         Some("-h" | "--help") => print!("{USAGE}"),
+        // Releases: a signing key pair; signing a package (on GitHub's
+        // machines); checking one; and updating without a window.
+        Some("keygen") => {
+            let out = PathBuf::from(args.get(1).expect("keygen WHERE-TO-PUT-THE-PRIVATE-KEY"));
+            match update::keygen(&out) {
+                Ok(public) => println!("public key: {public}
+private key written to {}", out.display()),
+                Err(e) => fail(e),
+            }
+        }
+        Some("sign") => {
+            for f in &args[1..] {
+                match update::sign(std::path::Path::new(f)) {
+                    Ok(sig) => println!("{}", sig.display()),
+                    Err(e) => fail(e),
+                }
+            }
+        }
+        Some("verify") => {
+            let f = PathBuf::from(args.get(1).expect("verify FILE"));
+            match update::verify(&f, &PathBuf::from(format!("{}.sig", f.display()))) {
+                Ok(()) => println!("signed by the release key"),
+                Err(e) => fail(e),
+            }
+        }
+        Some("self-update") => match update::check() {
+            None => println!("{} is the latest (or this copy can't update itself)", update::current()),
+            Some(v) => match update::install(&v, |_| {}) {
+                Ok(at) => println!("updated to {v}: {}", at.display()),
+                Err(e) => fail(e),
+            },
+        },
         // For trying things without a window: runs a verb, printing progress.
         Some("do") => {
             let action = args.get(1).and_then(|a| parse_job(a)).expect("do what? (see --help)");
@@ -389,4 +423,9 @@ fn open_mini(paths: Vec<PathBuf>, action: Job, cx: &mut App) {
 
 pub fn notify(title: &str, body: &str) {
     platform::notify(title, body);
+}
+
+fn fail(e: anyhow::Error) -> ! {
+    eprintln!("medipulator: {e:#}");
+    std::process::exit(1);
 }

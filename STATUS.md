@@ -1,7 +1,7 @@
 # Medipulator: project status
 
 
-*Last updated: 13 December 2026 (effects on the result's pixels: 5.6× faster on 4K)*
+*Last updated: 13 December 2026 (updates from inside the app; 0.2.0 ready to tag)*
 
 A gentle front end to ffmpeg, in Rust + GPUI. The soap bubble is copied from Dictate (`src/bubble.rs`) and allowed to drift; it gained a glowing progress liquid (`Params::fill`) and a picture seen through it like a lens (`Params::inside`).
 
@@ -283,6 +283,39 @@ The user's brief: the old columns mixed outputs, content changes and side files,
 9. Window sizes: at the default size, the "also" row sits just above the filmstrip. On a smaller screen the columns may now reach the filmstrip: tell me if they collide.
 
 **Not done / to decide:** README still describes "For… / Into…" (wait until the screen is settled, then new screenshots). The "more" droplet opens downwards and could cover the filmstrip if a column ever has many items (phase 2/3 will add ~11 actions). The bubble's grow/shrink doesn't apply in the compare/card view.
+
+## Updates from inside the app; 0.2.0 ready to tag (13 Dec)
+
+- **`src/update.rs`.**
+  - **The check:** once every 20 h, the app reads `version.txt` from GitHub's latest release, in the background. The result is kept in `update.json` in the config folder; a failed check also waits.
+  - **Never checks:**
+    - with `MEDIPULATOR_UPDATES=0`;
+    - in a copy run from a cargo `target` folder (the user's own builds and Nautilus scripts);
+    - where its folder can't be written;
+    - on a system releases aren't made for.
+  - **The chip:** a newer version shows as a glowing chip at the top right, beside ×: "Update to 0.2.1". While jobs run it reads "… when the jobs finish".
+  - **A click:**
+    1. downloads this system's package and its `.sig`;
+    2. checks an ed25519 signature over the package's SHA-256 against `PUBLIC_KEY`;
+    3. swaps the app in place and restarts it.
+  - **The swap on each system:**
+    - Linux: the new binary must first run `--help`, then it's renamed over the old.
+    - Mac: the `.app` comes from the dmg via `ditto` and is renamed in, with the old one kept until the rename succeeds.
+    - Windows: the running files are renamed `.old`, the new ones copied in, and `tidy()` deletes the leftovers at the next start.
+- **The signing key.**
+  - Private half: `~/.config/medipulator-release/signing-key` (mode 600, outside the repo), and the repository secret `MEDIPULATOR_SIGNING_KEY`. **Back it up:** without it, future releases can't be installed by the updater.
+  - Public half: in `update.rs`.
+  - Hidden commands: `keygen`, `sign FILE` (refuses a key the build doesn't trust), `verify FILE`, `self-update`. Testing: `MEDIPULATOR_UPDATE_URL` (e.g. `file://` a folder) and `MEDIPULATOR_PRETEND_VERSION`.
+- **Workflow.** On a tag, each job signs its package, the Linux job writes `version.txt`, and the release gets the `.sig` files and `version.txt`. A missing secret fails the release build.
+- **Tested on Linux, end to end:**
+  - A real 0.2.0 package, signed with the real key, served from a local folder. An installed copy pretending to be 0.1.0 updated itself: its file then matched the new build byte for byte, and it then reported itself up to date.
+  - A package changed by one byte was refused ("its signature doesn't match"), with the installed copy unchanged and no leftovers.
+  - The dev build never checks.
+  - The window starts with an update waiting and records the check, without panicking. (The chip itself has not been seen on screen.)
+  - Tests: 19 pass, including key and version tests.
+- **Not tested:** the Mac and Windows swaps. They need a tester to update from 0.2.0 to the next release.
+- Copies on 0.1.0 have no updater: they need installing by hand once.
+- Version bumped to **0.2.0** (Cargo.toml).
 
 ## Effects on the result's pixels: 5.6× faster on 4K (13 Dec)
 

@@ -35,6 +35,13 @@ unzip it, and run `Medipulator.exe`.
 It needs [ffmpeg](https://ffmpeg.org) (included on Windows). For details, other
 systems and building it yourself, see **[INSTALL.md](INSTALL.md)**.
 
+**Updates** (from 0.2.0): once a day it asks GitHub whether there's a newer
+release. When there is, a small "Update to …" appears at the top right; a
+click downloads it, checks it was signed by this project's release key,
+swaps it in and restarts. Nothing installs without that click, and the
+check sends nothing but the request itself. `MEDIPULATOR_UPDATES=0` turns it
+off. Copies built from source never check.
+
 <p align="center">
   <img src="docs/screenshots/studio.png" width="820" alt="The studio: a video in the bubble, presets on the left with their sizes, conversions on the right, the filmstrip below">
 </p>

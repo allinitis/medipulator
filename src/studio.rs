@@ -18,6 +18,7 @@ use gpui::{
     Bounds, Window, canvas, div, hsla, img, point, prelude::*, px, size,
 };
 
+use crate::update;
 use crate::batch::{Batch, State};
 use crate::frames::{self, Picture, View};
 use crate::dest::{self, Destination, Details};
@@ -95,6 +96,15 @@ struct DropAnim {
 }
 
 /// How far apart the droplets set off (and come back), in order.
+/// A newer version, and getting it.
+enum Update {
+    None,
+    Available(String),
+    Getting(String, f32),
+    Restarting,
+    Failed(String, String),
+}
+
 const STAGGER: Duration = Duration::from_millis(35);
 
 /// A size guess for a droplet.
@@ -299,6 +309,8 @@ pub struct Studio {
     colour_open: bool,
     /// Which of the theatre's icon buttons the pointer is over.
     button_hover: Option<&'static str>,
+    /// A newer version from GitHub, and how getting it is going.
+    update: Update,
     /// The last press on the frame moved it (so letting go doesn't play).
     frame_moved: bool,
     /// A/B: playing the original sound (C switches), not as it'll be made.
@@ -468,6 +480,7 @@ impl Studio {
             dial_hover: None,
             colour_open: true,
             button_hover: None,
+            update: Update::None,
             frame_moved: false,
             ab_original: false,
             look_busy: false,
@@ -537,7 +550,124 @@ impl Studio {
             quick_busy: false,
         };
         studio.add_files(paths, cx);
+        studio.watch_for_updates(cx);
         studio
+    }
+
+    // -------------------------------------------------------------- updates
+
+    /// Looks for a newer version now and then (`update::check` keeps it to
+    /// once a day, and never in a build of the source).
+    fn watch_for_updates(&mut self, cx: &mut Context<Self>) {
+        if !update::possible() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                let found = cx.background_executor().spawn(async { update::check() }).await;
+                let go_on = this
+                    .update(cx, |s, cx| {
+                        if let (Some(v), Update::None) = (found, &s.update) {
+                            s.update = Update::Available(v);
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !go_on {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(3600)).await;
+            }
+        })
+        .detach();
+    }
+
+    /// The update chip's click: download, check, swap, restart.
+    fn start_update(&mut self, cx: &mut Context<Self>) {
+        let v = match &self.update {
+            Update::Available(v) | Update::Failed(v, _) => v.clone(),
+            _ => return,
+        };
+        if !self.batch.read(cx).idle() {
+            return;
+        }
+        self.update = Update::Getting(v.clone(), 0.0);
+        cx.notify();
+        let (tx, rx) = async_channel::unbounded::<f32>();
+        cx.spawn(async move |this, cx| {
+            let version = v.clone();
+            let job = cx.background_executor().spawn(async move {
+                update::install(&version, move |p| {
+                    tx.try_send(p).ok();
+                })
+            });
+            while let Ok(p) = rx.recv().await {
+                this.update(cx, |s, cx| {
+                    if let Update::Getting(_, f) = &mut s.update {
+                        *f = p;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+            let done = job.await;
+            this.update(cx, |s, cx| {
+                match done.and_then(|at| update::restart(&at)) {
+                    Ok(()) => {
+                        s.update = Update::Restarting;
+                        cx.quit();
+                    }
+                    Err(e) => s.update = Update::Failed(v, format!("{e:#}")),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Top right, beside ×: a quiet glowing chip while there's a newer
+    /// version. Nothing at all when there isn't.
+    fn update_chip(&self, shown: f32, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let busy = !self.batch.read(cx).idle();
+        let (words, lit): (String, bool) = match &self.update {
+            Update::None => return None,
+            Update::Available(v) if busy => (format!("{v} when the jobs finish"), false),
+            Update::Available(v) => (format!("Update to {v}"), true),
+            Update::Getting(v, p) => (format!("Getting {v} · {:.0}%", p * 100.0), false),
+            Update::Restarting => ("Restarting…".into(), false),
+            Update::Failed(_, e) => (format!("Update failed: {e} · try again"), true),
+        };
+        let accent = hsla(self.hue, 0.75, 0.68, 1.0);
+        let failed = matches!(self.update, Update::Failed(..));
+        Some(
+            div()
+                .id("update")
+                .absolute()
+                .top(px(11.0))
+                .right(px(48.0))
+                .max_w(px(420.0))
+                .h(px(24.0))
+                .px_3()
+                .rounded(px(12.0))
+                .flex()
+                .items_center()
+                .gap_2()
+                .bg(hsla(0.0, 0.0, 0.03, 0.6))
+                .border_1()
+                .border_color(if lit { accent.opacity(0.6) } else { white(0.12) })
+                .text_size(px(11.5))
+                .text_color(white(if failed { 0.6 } else { 0.8 }))
+                .opacity(shown.max(0.5))
+                .occlude()
+                // Anything that blocks what's beneath it must take dropped files too.
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_files(paths.paths().to_vec(), cx)))
+                .when(lit && !busy, |d| d.cursor_pointer().hover(|s| s.border_color(accent)))
+                .on_click(cx.listener(|this, _, _, cx| this.start_update(cx)))
+                .child(div().flex_none().size(px(6.0)).rounded_full().bg(if failed { hsla(0.0, 0.7, 0.6, 1.0) } else { accent }))
+                .child(div().truncate().child(words))
+                .into_any_element(),
+        )
     }
 
     // ---------------------------------------------------------------- files
@@ -5334,6 +5464,7 @@ impl Studio {
     }
 
     fn corner_buttons(&self, shown: f32, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let chip = if self.theatre { None } else { self.update_chip(shown, cx) };
         let mut out = vec![
             div()
                 .id("close")
@@ -5372,6 +5503,7 @@ impl Studio {
                     .into_any_element(),
             );
         }
+        out.extend(chip);
         out
     }
 

@@ -48,9 +48,24 @@ jobs:
         with:
           name: medipulator-${{ runner.os }}
           path: ${{ matrix.files }}
+      # Releases only: each package signed with the release key (the app
+      # installs no update without it), and the version for the app to see.
+      - name: Sign
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          MEDIPULATOR_SIGNING_KEY: ${{ secrets.MEDIPULATOR_SIGNING_KEY }}
+        run: |
+          for f in ${{ matrix.files }}; do target/release/medipulator sign "$f"; done
+          if [ "$RUNNER_OS" = Linux ]; then
+            sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1 > target/package/version.txt
+          fi
       - name: Draft release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
           draft: true
-          files: ${{ matrix.files }}
+          files: |
+            ${{ matrix.files }}
+            target/package/*.sig
+            target/package/version.txt
