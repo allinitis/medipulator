@@ -218,10 +218,41 @@ enum Handle {
 /// What the theatre is showing.
 struct Shown {
     image: Arc<RenderImage>,
+    /// The frame as decoded, and the look it was drawn with (redrawn when
+    /// the picture actions change).
+    raw: Arc<Picture>,
+    style: Style,
     /// The moment asked for (not necessarily the frame's own time).
     at: f64,
     /// The exact frame, sharp (not the proxy's or a keyframe).
     exact: bool,
+}
+
+/// How the theatre shows the picture: as the picture actions will make it.
+type Style = frames::Styling;
+
+/// Reframe's frame being dragged.
+#[derive(Clone, Copy)]
+enum FrameDrag {
+    /// Moved: where the press was, where the frame was, how far 1 px moves
+    /// it (0..1 per px, in the picture), and screen → picture for the turn.
+    Move(gpui::Point<Pixels>, (f32, f32), (f32, f32), [[f32; 2]; 2]),
+    /// Resized by a corner: the opposite corner (on screen) stays put.
+    Resize(Resize),
+}
+
+#[derive(Clone, Copy)]
+struct Resize {
+    /// The corner that stays, on screen.
+    anchor: (f32, f32),
+    /// The frame at full size, on screen.
+    full: (f32, f32),
+    /// The video on screen, and pixels of picture per screen pixel.
+    video: (f32, f32, f32, f32),
+    per_px: f32,
+    turn: Option<recipe::Turn>,
+    /// The picture's own size, before turning.
+    source: (u32, u32),
 }
 
 pub struct Studio {
@@ -255,11 +286,25 @@ pub struct Studio {
     eq_drag: Option<usize>,
     /// Reframe's frame being dragged over the video: where the press was,
     /// where the frame was, and how far 1 px moves it (0..1 per px).
-    frame_drag: Option<(gpui::Point<Pixels>, (f32, f32), (f32, f32))>,
+    frame_drag: Option<FrameDrag>,
+    /// The video makes room for Reframe's frame (above the timeline): 0..1.
+    room: Spring,
+    /// The theatre's controls: shown on a move, faded out while watching.
+    chrome: Spring,
+    chrome_at: Instant,
+    /// A Colour dial being turned: which, where the press was, its value then.
+    dial_drag: Option<(usize, f32, f32)>,
+    dial_hover: Option<usize>,
+    /// Over a video in the theatre: Colour's dials are showing (G).
+    colour_open: bool,
+    /// Which of the theatre's icon buttons the pointer is over.
+    button_hover: Option<&'static str>,
     /// The last press on the frame moved it (so letting go doesn't play).
     frame_moved: bool,
     /// A/B: playing the original sound (C switches), not as it'll be made.
     ab_original: bool,
+    /// Brighten's look being worked out for this file and cut.
+    look_busy: bool,
     eq_hover: Option<usize>,
     /// Over a video in the theatre: the sound panel is open (S).
     sound_open: bool,
@@ -416,8 +461,16 @@ impl Studio {
             sound_open: false,
             level_busy: None,
             frame_drag: None,
+            room: Spring::new(0.0),
+            chrome: Spring::new(1.0),
+            chrome_at: Instant::now(),
+            dial_drag: None,
+            dial_hover: None,
+            colour_open: true,
+            button_hover: None,
             frame_moved: false,
             ab_original: false,
+            look_busy: false,
             vu: [0.0; 2],
             vu_hold: [(0.0, Instant::now()); 2],
             over_at: None,
@@ -1310,6 +1363,16 @@ impl Studio {
         ease(&mut self.thumb_alpha, thumb, 2.0, dt);
         self.theatre_k.set_target(if self.theatre { 1.0 } else { 0.0 });
         self.theatre_k.step(dt, SNAPPY);
+        // Room for Reframe's frame, clear of the timeline.
+        let framing = self.single_timed().is_some_and(|m| m.kind == Kind::Video && self.recipe.active(m).contains(&Action::Reframe));
+        self.room.set_target(if framing { 1.0 } else { 0.0 });
+        self.room.step(dt, GENTLE);
+        // The controls: there while paused, or for a while after the pointer
+        // moves, or while anything's held.
+        let held = self.frame_drag.is_some() || self.dial_drag.is_some() || self.dragging.is_some() || self.eq_drag.is_some();
+        let watching = self.player.is_some() && !held && self.chrome_at.elapsed().as_secs_f32() > 2.5;
+        self.chrome.set_target(if watching { 0.0 } else { 1.0 });
+        self.chrome.step(dt, if watching { FOLD } else { SNAPPY });
         self.step_drawn(dt);
 
         let fill = if busy {
@@ -1410,13 +1473,14 @@ impl Studio {
 
     /// Anything still moving that wants every frame.
     fn moving(&self, cx: &App) -> bool {
-        let springs = [&self.reveal, &self.theatre_k, &self.swell, &self.bubble_scale, &self.bubble_lift];
+        let springs = [&self.reveal, &self.theatre_k, &self.swell, &self.bubble_scale, &self.bubble_lift, &self.room, &self.chrome];
         springs.iter().any(|s| !s.settled())
             || self.drawn.iter().any(|s| !s.settled())
             || self.drops_moving.get()
             || self.player.is_some()
             || self.dragging.is_some()
             || self.frame_drag.is_some()
+            || self.dial_drag.is_some()
             || self.eq_drag.is_some()
             || cx.has_active_drag()
             || !self.batch.read(cx).idle()
@@ -1570,6 +1634,77 @@ impl Studio {
 
     /// Keeps playback's sound in step with the recipe: live effects change
     /// at once; Clean up starts the sound again from where it is.
+    /// The picture actions the theatre shows as it plays (Turn, Brighten).
+    fn style(&self) -> Style {
+        let Some(m) = self.single_timed().filter(|m| m.kind == Kind::Video) else { return Style::default() };
+        let active = self.recipe.active(m);
+        let turn = active.contains(&Action::Turn).then_some(self.recipe.picture.turn);
+        let look = if active.contains(&Action::Brighten) { job::known_look(m, &self.trim).filter(|l| !l.is_none()) } else { None };
+        let grade = Some(self.recipe.picture.grade).filter(|g| active.contains(&Action::Colour) && !g.is_neutral());
+        // The vignette is round the reframed picture (it comes after the crop).
+        let (sw, sh) = (m.width.max(1) as f32, m.height.max(1) as f32);
+        let (x, y, fw, fh) = if active.contains(&Action::Reframe) {
+            let (x, y, w, h) = self.recipe.frame(m);
+            (x as f32, y as f32, w as f32, h as f32)
+        } else {
+            (0.0, 0.0, sw, sh)
+        };
+        let vignette_box = ((x + fw / 2.0) / sw, (y + fh / 2.0) / sh, (fw * fw + fh * fh).sqrt() / 2.0 / sw, sw / sh);
+        Style { turn, look, grade, vignette_box }
+    }
+
+    /// Where the video goes in the theatre: the whole panel, or (Reframe
+    /// on) the clear space above the timeline, so every edge of the frame
+    /// can be reached.
+    fn video_area(&self, w: f32, h: f32) -> (f32, f32, f32, f32) {
+        let (x, y, vw, vh) = video_rect(w, h);
+        let k = self.room.value.clamp(0.0, 1.0);
+        let top = 64.0;
+        let bottom = theatre_strip(w, h).1 - 18.0;
+        (x + 40.0 * k, lerp(y, top, k), vw - 80.0 * k, lerp(vh, bottom - top, k))
+    }
+
+    /// The video's size as the theatre shows it (turned, if it will be).
+    fn shown_dims(&self, m: &Media) -> (u32, u32) {
+        if self.style().turn.is_some_and(recipe::Turn::sideways) { (m.height, m.width) } else { (m.width, m.height) }
+    }
+
+    /// A frame for the theatre, in the current style.
+    fn shown(&self, pic: Arc<Picture>, at: f64, exact: bool) -> Shown {
+        let style = self.style();
+        Shown { image: pic.render_styled(&style), raw: pic, style, at, exact }
+    }
+
+    /// How fast playback runs (Speed, as it will be made).
+    fn live_speed(&self) -> f64 {
+        match self.single_timed() {
+            Some(m) if self.recipe.active(m).contains(&Action::Speed) => self.recipe.picture.speed.factor(),
+            _ => 1.0,
+        }
+    }
+
+    /// Starts working out Brighten's look for the file in view, if it's on.
+    fn want_look(&mut self, cx: &mut Context<Self>) {
+        let Some(m) = self.single_timed().filter(|m| m.kind == Kind::Video).cloned() else { return };
+        if self.look_busy || !self.recipe.active(&m).contains(&Action::Brighten) || job::known_look(&m, &self.trim).is_some() {
+            return;
+        }
+        self.look_busy = true;
+        let trim = self.trim;
+        cx.spawn(async move |this, cx| {
+            let r = cx.background_executor().spawn(async move { job::look(&m, &trim) }).await;
+            if let Err(e) = r {
+                eprintln!("medipulator: looking at the light: {e:#}");
+            }
+            this.update(cx, |s, cx| {
+                s.look_busy = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Something in the recipe changes the sound (so A/B means something).
     fn changes_sound(&self) -> bool {
         self.single_timed().is_some_and(|m| m.has_audio && self.recipe.active(m).iter().any(|a| a.is_sound()))
@@ -1636,7 +1771,21 @@ impl Studio {
             self.overs_for = fx.clone();
         }
         self.live.set(fx);
-        if self.player.as_ref().is_some_and(|p| p.decode_filter != decode) {
+        self.want_look(cx);
+        // The picture in the theatre follows Turn and Brighten.
+        let style = self.style();
+        // Playing: the player draws them so (a few frames on); paused: this
+        // one is redrawn here, at once.
+        if let Some(p) = &self.player {
+            *p.style.lock().unwrap() = style;
+        } else if let Some(sh) = &mut self.shown
+            && sh.style != style
+        {
+            sh.image = sh.raw.render_styled(&style);
+            sh.style = style;
+        }
+        let speed = self.live_speed();
+        if self.player.as_ref().is_some_and(|p| p.decode_filter != decode || p.speed != speed) {
             self.pause();
             self.play(window);
         }
@@ -1751,7 +1900,7 @@ impl Studio {
         }
         let (vw, vh) = self.video_pixels(&m, window);
         let (_, decode) = self.sound_fx();
-        match Player::start(&m, self.playhead, vw, vh, self.live.clone(), decode) {
+        match Player::start(&m, self.playhead, vw, vh, self.live.clone(), decode, self.live_speed(), self.style()) {
             Ok(p) => self.player = Some(p),
             Err(e) => eprintln!("medipulator: can't play: {e:#}"),
         }
@@ -1776,7 +1925,7 @@ impl Studio {
     /// The video's size in device pixels where it's shown (at most 1080p:
     /// enough to judge, light to decode).
     fn video_pixels(&self, m: &Media, window: &Window) -> (usize, usize) {
-        let (_, _, rw, rh) = video_rect(self.viewport.0, self.viewport.1);
+        let (_, _, rw, rh) = self.video_area(self.viewport.0, self.viewport.1);
         let scale = window.scale_factor();
         player::fit(m.width, m.height, (rw * scale).min(1920.0), (rh * scale).min(1080.0))
     }
@@ -1803,8 +1952,8 @@ impl Studio {
             if audio_only {
                 return;
             }
-            if let Some((at, pic)) = p.picture() {
-                self.shown = Some(Shown { image: pic.render_image(), at, exact: true });
+            if let Some((at, r)) = p.picture() {
+                self.shown = Some(Shown { image: r.image, raw: r.raw, style: r.style, at, exact: true });
             }
             return;
         }
@@ -1815,7 +1964,7 @@ impl Studio {
         let current = self.shown.as_ref().is_some_and(|s| (s.at - t).abs() < 1e-6);
         if !current {
             if let Some(pic) = self.proxy.as_ref().and_then(|p| p.at(t)) {
-                self.shown = Some(Shown { image: pic.render_image(), at: t, exact: false });
+                self.shown = Some(self.shown(pic, t, false));
             } else if !self.quick_busy {
                 // The proxy hasn't got here yet: the nearest keyframe.
                 self.quick_busy = true;
@@ -1829,7 +1978,7 @@ impl Studio {
                             && s.player.is_none()
                             && !s.shown.as_ref().is_some_and(|x| x.exact && (x.at - s.playhead).abs() < 1e-6)
                         {
-                            s.shown = Some(Shown { image: pic.render_image(), at: t, exact: false });
+                            s.shown = Some(s.shown(Arc::new(pic), t, false));
                         }
                         cx.notify();
                     })
@@ -1851,7 +2000,7 @@ impl Studio {
                         && s.player.is_none()
                         && (s.playhead - t).abs() < 1e-6
                     {
-                        s.shown = Some(Shown { image: pic.render_image(), at: t, exact: true });
+                        s.shown = Some(s.shown(Arc::new(pic), t, true));
                     }
                     cx.notify();
                 })
@@ -1865,7 +2014,7 @@ impl Studio {
     /// to the bubble once the panel has folded away.
     fn fit_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let open = !self.files.is_empty() || !self.batch.read(cx).idle();
-        let video = self.single_timed().filter(|m| m.kind == Kind::Video).map(|m| (m.width, m.height));
+        let video = self.single_timed().filter(|m| m.kind == Kind::Video).map(|m| self.shown_dims(m));
         let want = match video {
             // In the theatre the window takes the video's shape, so the
             // picture runs to its edges.
@@ -2090,6 +2239,7 @@ impl Render for Studio {
                     this.update(cx, |s, cx| {
                         s.eq_drag = None;
                         s.frame_drag = None;
+                        s.dial_drag = None;
                         if let Some(handle) = s.dragging.take() {
                             s.release_drag(handle);
                             s.on_trim_done(cx);
@@ -2186,12 +2336,16 @@ impl Render for Studio {
                     self.drops.borrow_mut().retain(|_, a| a.seen == frame);
                     root = root.children(self.sentence(bx, by, shown * calm, cx));
                 }
+                // In the theatre the controls fade while just watching.
+                let chrome = lerp(1.0, self.chrome.value.clamp(0.0, 1.0), tk.min(1.0));
                 if tk > 0.0 {
                     root = root.children(self.theatre_view(w, h, tk.min(1.0), cx));
                 }
-                root = root.children(self.timeline(t, w, h, shown, cx));
+                root = root.children(self.timeline(t, w, h, shown * chrome, cx));
                 if tk > 0.01 {
-                    root = root.children(self.sound_desk(w, h, tk.min(1.0), cx));
+                    root = root.children(self.sound_desk(w, h, tk.min(1.0) * chrome, cx));
+                    root = root.children(self.colour_dials(w, h, tk.min(1.0) * chrome, cx));
+                    root = root.children(self.theatre_buttons(w, h, tk.min(1.0) * chrome, cx));
                 }
             }
             if calm > 0.0 {
@@ -2336,10 +2490,12 @@ impl Studio {
             match ev.keystroke.key.as_str() {
                 "space" => self.toggle_play(window),
                 "escape" if self.sound_open => self.sound_open = false,
+                "escape" if self.colour_open && self.colour_showing() => self.colour_open = false,
                 "escape" | "enter" => self.leave_theatre(),
                 "s" if self.single_timed().is_some_and(|m| m.kind == Kind::Video && m.has_audio) => {
                     self.sound_open = !self.sound_open
                 }
+                "g" if self.single_timed().is_some_and(|m| m.kind == Kind::Video) => self.toggle_colour(cx),
                 "c" if self.changes_sound() => self.ab_original = !self.ab_original,
                 "left" => self.seek(self.playhead - if shift { 5.0 } else { 1.0 }),
                 "right" => self.seek(self.playhead + if shift { 5.0 } else { 1.0 }),
@@ -2398,10 +2554,35 @@ impl Studio {
 
     fn on_pointer_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let held = ev.pressed_button == Some(MouseButton::Left);
-        if let Some((from, at, (kx, ky))) = self.frame_drag {
+        self.chrome_at = Instant::now();
+        if let Some((i, from_y, from_v)) = self.dial_drag {
+            if held {
+                // Up turns it up: the whole range in about 220 px.
+                let d = &recipe::DIALS[i];
+                let v = from_v + (from_y - f32::from(ev.position.y)) * (d.max - d.min) / 220.0;
+                // Rests on its middle when it passes near.
+                let v = if (v - d.neutral).abs() < (d.max - d.min) * 0.015 { d.neutral } else { v };
+                self.recipe.picture.grade.set(i, v);
+                cx.notify();
+            } else {
+                self.dial_drag = None;
+            }
+        }
+        if let Some(FrameDrag::Resize(r)) = self.frame_drag {
+            if held {
+                self.resize_frame(&r, (f32::from(ev.position.x), f32::from(ev.position.y)));
+                self.frame_moved = true;
+                cx.notify();
+            } else {
+                self.frame_drag = None;
+            }
+        }
+        if let Some(FrameDrag::Move(from, at, (kx, ky), turn)) = self.frame_drag {
             if held {
                 let d = ev.position - from;
-                let (dx, dy) = (f32::from(d.x), f32::from(d.y));
+                let (sx, sy) = (f32::from(d.x), f32::from(d.y));
+                // On screen → in the picture before it's turned.
+                let (dx, dy) = (turn[0][0] * sx + turn[0][1] * sy, turn[1][0] * sx + turn[1][1] * sy);
                 if dx.abs() + dy.abs() > 3.0 {
                     self.frame_moved = true;
                 }
@@ -3992,8 +4173,9 @@ impl Studio {
 
         let kept = end - start;
         let words = if tk > 0.5 {
+            let keys = if video { " · G colour · S sound" } else { "" };
             format!(
-                "cut {} – {} · {}      Space play · I / O set the cut · ← → a second · Esc done",
+                "cut {} – {} · {}      Space play · I / O set the cut · ← → a second{keys} · Esc done",
                 clock(start),
                 clock(end),
                 clock(kept)
@@ -4124,8 +4306,9 @@ impl Studio {
         let m = self.single_timed()?;
         let mut layer = div().absolute().top_0().left_0().size_full().opacity(tk);
         if m.kind == Kind::Video {
-            let (rx, ry, rw, rh) = video_rect(w, h);
-            let (fw, fh) = player::fit(m.width, m.height, rw * 4.0, rh * 4.0);
+            let (rx, ry, rw, rh) = self.video_area(w, h);
+            let (mw, mh) = self.shown_dims(m);
+            let (fw, fh) = player::fit(mw, mh, rw * 4.0, rh * 4.0);
             let (mut fw, mut fh) = (fw as f32 / 4.0, fh as f32 / 4.0);
             // When the window's shape is close to the video's (maximised, say),
             // fill it edge to edge and lose a sliver rather than show bars.
@@ -4190,7 +4373,8 @@ impl Studio {
         }
         let playing = self.player.is_some();
         let readout = format!("{}  {} / {}", if playing { "❚❚" } else { "▶" }, clock(self.playhead), clock(m.duration));
-        Some(layer.child(halo_text(readout, w - 250.0, 22.0, 220.0, cx)).into_any_element())
+        let chrome = self.chrome.value.clamp(0.0, 1.0);
+        Some(layer.child(div().opacity(chrome).child(halo_text(readout, w - 250.0, 22.0, 220.0, cx))).into_any_element())
     }
 
     /// Reframe's frame over the video in the theatre: what's kept, bright;
@@ -4208,13 +4392,38 @@ impl Studio {
             return None;
         }
         let (x, y, w, h) = self.recipe.frame(m);
-        let k = gw / m.width as f32;
-        let (bx, by, bw, bh) = (gx + x as f32 * k, gy + y as f32 * k, w as f32 * k, h as f32 * k);
+        // The frame is cut before the turn; the theatre shows it turned:
+        // where the frame lands, and how a drag on screen moves it in the
+        // picture.
+        use recipe::Turn;
+        let (sw, sh) = (m.width, m.height);
+        let turn = self.style().turn;
+        let ((dx, dy, dw, dh), turn_m) = match turn {
+            None => ((x, y, w, h), [[1.0, 0.0], [0.0, 1.0]]),
+            Some(Turn::Right) => ((sh - y - h, x, h, w), [[0.0, 1.0], [-1.0, 0.0]]),
+            Some(Turn::Left) => ((y, sw - x - w, h, w), [[0.0, -1.0], [1.0, 0.0]]),
+            Some(Turn::Half) => ((sw - x - w, sh - y - h, w, h), [[-1.0, 0.0], [0.0, -1.0]]),
+            Some(Turn::Mirror) => ((sw - x - w, y, w, h), [[-1.0, 0.0], [0.0, 1.0]]),
+        };
+        let shown_w = self.shown_dims(m).0;
+        let k = gw / shown_w as f32;
+        let (bx, by, bw, bh) = (gx + dx as f32 * k, gy + dy as f32 * k, dw as f32 * k, dh as f32 * k);
         let accent = hsla(self.hue, 0.75, 0.7, 1.0);
         let dragging = self.frame_drag.is_some();
+        // The frame's own lines fade with the controls; the veils stay (they
+        // show what's kept).
+        let chrome = self.chrome.value.clamp(0.0, 1.0);
         let veil = hsla(0.0, 0.0, 0.02, if dragging { 0.5 } else { 0.66 });
-        let sideways = self.recipe.active(m).contains(&Action::Turn) && self.recipe.picture.turn.sideways();
-        let label = format!("{}{}  ·  drag to move", self.recipe.aspect(m).label(), if sideways { " once turned" } else { "" });
+        let label = format!("{}  ·  drag to move, corners to resize", self.recipe.aspect(m).label());
+        // The frame at full size, on screen (for resizing from a corner).
+        let full = {
+            let mut r = self.recipe.clone();
+            r.picture.frame_size = 1.0;
+            let (_, _, w1, h1) = r.frame(m);
+            let sideways = turn.is_some_and(Turn::sideways);
+            let (dw1, dh1) = if sideways { (h1, w1) } else { (w1, h1) };
+            (dw1 as f32 * k, dh1 as f32 * k)
+        };
         let painted = canvas(|_, _, _| {}, move |_, _, window, _| {
             window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
                 let quad = |window: &mut Window, x: f32, y: f32, w: f32, h: f32, c: Hsla| {
@@ -4227,6 +4436,11 @@ impl Studio {
                 quad(window, gx, by + bh, gw, gy + gh - by - bh, veil);
                 quad(window, gx, by, bx - gx, bh, veil);
                 quad(window, bx + bw, by, gx + gw - bx - bw, bh, veil);
+                if chrome < 0.01 {
+                    return;
+                }
+                let accent = accent.opacity(chrome);
+                let white = |a: f32| white(a * chrome);
                 // A soft glow, then the edge.
                 for (grow, alpha) in [(6.0, 0.08), (3.0, 0.16)] {
                     window.paint_quad(
@@ -4250,12 +4464,18 @@ impl Studio {
                         quad(window, bx, by + bh * f, bw, 1.0, white(0.25));
                     }
                 }
-                // Corner marks.
-                let l = 18.0f32.min(bw / 4.0).min(bh / 4.0);
+                // Corner handles: bright brackets, and a glowing bead to grab.
+                let l = 20.0f32.min(bw / 4.0).min(bh / 4.0);
                 for (cx0, cy0, sx, sy) in [(bx, by, 1.0, 1.0), (bx + bw, by, -1.0, 1.0), (bx, by + bh, 1.0, -1.0), (bx + bw, by + bh, -1.0, -1.0)] {
                     let (hx, vy) = (if sx > 0.0 { cx0 } else { cx0 - l }, if sy > 0.0 { cy0 } else { cy0 - l });
                     quad(window, hx, if sy > 0.0 { cy0 } else { cy0 - 3.0 }, l, 3.0, white(0.95));
                     quad(window, if sx > 0.0 { cx0 } else { cx0 - 3.0 }, vy, 3.0, l, white(0.95));
+                    for (r, a) in [(9.0, 0.12), (6.0, 0.3), (3.5, 1.0)] {
+                        window.paint_quad(
+                            gpui::fill(Bounds::new(point(px(cx0 - r), px(cy0 - r)), size(px(2.0 * r), px(2.0 * r))), if a < 1.0 { accent.opacity(a * chrome) } else { white(1.0) })
+                                .corner_radii(px(r)),
+                        );
+                    }
                 }
             });
         })
@@ -4275,7 +4495,7 @@ impl Studio {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                    this.frame_drag = Some((ev.position, this.recipe.picture.frame_at, per));
+                    this.frame_drag = Some(FrameDrag::Move(ev.position, this.recipe.picture.frame_at, per, turn_m));
                     this.frame_moved = false;
                     cx.notify();
                 }),
@@ -4287,10 +4507,38 @@ impl Studio {
                 }
                 cx.notify();
             }));
+        // The corners: press one and the opposite one stays put.
+        let source = (m.width, m.height);
+        let corners = [(bx, by, bx + bw, by + bh), (bx + bw, by, bx, by + bh), (bx, by + bh, bx + bw, by), (bx + bw, by + bh, bx, by)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (cx0, cy0, ax, ay))| {
+                let r = Resize { anchor: (ax, ay), full, video: (gx, gy, gw, gh), per_px: 1.0 / k, turn, source };
+                div()
+                    .id(("frame-corner", i))
+                    .absolute()
+                    .left(px(cx0 - 14.0))
+                    .top(px(cy0 - 14.0))
+                    .size(px(28.0))
+                    .rounded_full()
+                    .cursor(if i == 0 || i == 3 { gpui::CursorStyle::ResizeUpLeftDownRight } else { gpui::CursorStyle::ResizeUpRightDownLeft })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.frame_drag = Some(FrameDrag::Resize(r));
+                            this.frame_moved = false;
+                            cx.notify();
+                        }),
+                    )
+                    .on_click(|_, _, cx| cx.stop_propagation())
+            })
+            .collect::<Vec<_>>();
         let tag = div()
             .absolute()
-            .left(px(bx + 10.0))
+            .left(px(bx + 24.0))
             .top(px(by + 10.0))
+            .opacity(chrome)
             .px(px(8.0))
             .h(px(20.0))
             .rounded(px(10.0))
@@ -4300,7 +4548,386 @@ impl Studio {
             .text_size(px(11.0))
             .text_color(white(0.9))
             .child(label);
-        Some(div().absolute().size_full().opacity(tk).child(painted).child(handle).child(tag).into_any_element())
+        Some(
+            div()
+                .absolute()
+                .size_full()
+                .opacity(tk)
+                .child(painted)
+                .child(handle)
+                .children(corners)
+                .child(tag)
+                .into_any_element(),
+        )
+    }
+
+    /// Colour's dials are on screen.
+    fn colour_showing(&self) -> bool {
+        self.single_timed().is_some_and(|m| m.kind == Kind::Video && self.recipe.active(m).contains(&Action::Colour))
+            && self.colour_open
+            && !self.sound_open
+    }
+
+    /// Colour's button (or G): turns Colour on and shows its dials, or
+    /// shows or hides them.
+    fn toggle_colour(&mut self, cx: &mut Context<Self>) {
+        let on = self.single_timed().is_some_and(|m| self.recipe.active(m).contains(&Action::Colour));
+        if !on {
+            self.toggle_action(Action::Colour, cx);
+            self.colour_open = true;
+        } else {
+            self.colour_open = !self.colour_showing();
+        }
+        if self.colour_open {
+            self.sound_open = false;
+        }
+        cx.notify();
+    }
+
+    /// In the theatre over a video, above the timeline's right end: two
+    /// glass buttons, icons only. Colour (three lights crossing) and Sound
+    /// (an equaliser's bars). Lit while their panel is open, or their
+    /// actions are on; a word and its key on hover.
+    fn theatre_buttons(&self, w: f32, h: f32, alpha: f32, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let m = self.single_timed().filter(|m| m.kind == Kind::Video)?;
+        if alpha < 0.01 {
+            return None;
+        }
+        let active = self.recipe.active(m);
+        let (_, strip_y, _) = theatre_strip(w, h);
+        let accent = hsla(self.hue, 0.75, 0.68, 1.0);
+        const B: f32 = 34.0;
+        let y = strip_y - 14.0 - B;
+        let mut layer = div().absolute().top_0().left_0().size_full().opacity(alpha);
+        let mut x = w - 40.0 - B;
+        let mut buttons: Vec<(&'static str, &'static str, bool, bool)> = Vec::new();
+        if m.has_audio && !self.sound_open {
+            buttons.push(("sound", "Sound · S", self.sound_open, active.iter().any(|a| a.is_sound())));
+        }
+        buttons.push(("colour", "Colour · G", self.colour_showing(), active.contains(&Action::Colour)));
+        for (id, words, open, used) in buttons {
+            let hovered = self.button_hover == Some(id);
+            let lit = open || used;
+            let (bx, by) = (x, y);
+            let painted = canvas(|_, _, _| {}, move |_, _, window, _| {
+                let r = B / 2.0;
+                let (cx0, cy0) = (bx + r, by + r);
+                let disc = |window: &mut Window, x: f32, y: f32, r: f32, c: Hsla| {
+                    window.paint_quad(gpui::fill(Bounds::new(point(px(x - r), px(y - r)), size(px(2.0 * r), px(2.0 * r))), c).corner_radii(px(r)));
+                };
+                // A halo when lit, the glass, its rim.
+                if lit {
+                    disc(window, cx0, cy0, r + 6.0, accent.opacity(0.1));
+                    disc(window, cx0, cy0, r + 3.0, accent.opacity(0.16));
+                }
+                window.paint_quad(
+                    gpui::fill(Bounds::new(point(px(bx), px(by)), size(px(B), px(B))), hsla(0.0, 0.0, 0.03, if hovered { 0.8 } else { 0.62 }))
+                        .corner_radii(px(r))
+                        .border_widths(px(1.0))
+                        .border_color(if lit { accent.opacity(0.75) } else { white(if hovered { 0.3 } else { 0.14 }) }),
+                );
+                let bright = if lit || hovered { 1.0 } else { 0.7 };
+                if id == "colour" {
+                    // Three lights crossing: red, green, blue.
+                    for (k, hue) in [(0.0f32, 0.0f32), (1.0, 0.36), (2.0, 0.62)] {
+                        let a = (-90.0 + 120.0 * k).to_radians();
+                        let (lx, ly) = (cx0 + 4.2 * a.cos(), cy0 + 4.2 * a.sin());
+                        disc(window, lx, ly, 6.2, hsla(hue, 0.9, 0.6, 0.55 * bright));
+                    }
+                    disc(window, cx0, cy0, 1.6, white(0.9 * bright));
+                } else {
+                    // An equaliser's bars.
+                    for (k, tall) in [5.0f32, 10.0, 14.0, 8.0, 11.0].into_iter().enumerate() {
+                        let bx0 = cx0 - 9.0 + k as f32 * 4.0;
+                        window.paint_quad(
+                            gpui::fill(Bounds::new(point(px(bx0), px(cy0 - tall / 2.0)), size(px(2.2), px(tall))), white(0.9 * bright)).corner_radii(px(1.1)),
+                        );
+                    }
+                }
+            })
+            .absolute()
+            .size_full();
+            layer = layer.child(painted);
+            if hovered {
+                layer = layer.child(
+                    div()
+                        .absolute()
+                        .left(px(bx - 40.0))
+                        .top(px(by - 22.0))
+                        .w(px(B + 80.0))
+                        .flex()
+                        .justify_center()
+                        .text_size(px(10.5))
+                        .text_color(white(0.7))
+                        .child(words),
+                );
+            }
+            layer = layer.child(
+                div()
+                    .id(id)
+                    .absolute()
+                    .left(px(bx))
+                    .top(px(by))
+                    .size(px(B))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .occlude()
+                    // Anything that blocks what's beneath it must take dropped files too.
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_files(paths.paths().to_vec(), cx)))
+                    .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                        this.button_hover = if *over { Some(id) } else { this.button_hover.filter(|b| *b != id) };
+                        cx.notify();
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if id == "colour" {
+                            this.toggle_colour(cx);
+                        } else {
+                            this.sound_open = true;
+                            this.colour_open = false;
+                        }
+                        cx.notify();
+                    })),
+            );
+            x -= B + 10.0;
+        }
+        Some(layer.into_any_element())
+    }
+
+    /// Colour's dials, over the video's right side in the theatre: each a
+    /// glowing timer dial; drag up or down to turn, scroll to nudge,
+    /// double-click to rest it. Above them: Auto (Brighten) and Reset.
+    fn colour_dials(&self, w: f32, h: f32, alpha: f32, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let m = self.single_timed().filter(|m| m.kind == Kind::Video)?;
+        if alpha < 0.01 || !self.colour_open || self.sound_open || !self.recipe.active(m).contains(&Action::Colour) {
+            return None;
+        }
+        const D: f32 = 52.0;
+        const CELL_H: f32 = 78.0;
+        const CELL_W: f32 = 84.0;
+        let top = 72.0;
+        let bottom = theatre_strip(w, h).1 - 16.0;
+        let rows = (((bottom - top - 36.0) / CELL_H).floor() as usize).clamp(2, recipe::DIALS.len());
+        let cols = recipe::DIALS.len().div_ceil(rows);
+        let x0 = w - 24.0 - cols as f32 * CELL_W;
+        let grade = self.recipe.picture.grade;
+        let mut layer = div().absolute().top_0().left_0().size_full().opacity(alpha);
+        // A soft dark wash behind the column, so the dials read on any picture.
+        layer = layer.child(
+            div()
+                .absolute()
+                .left(px(x0 - 10.0))
+                .top(px(top - 12.0))
+                .w(px(cols as f32 * CELL_W + 20.0))
+                .h(px(36.0 + rows as f32 * CELL_H + 16.0))
+                .rounded(px(22.0))
+                .bg(hsla(0.0, 0.0, 0.02, 0.42))
+                .border_1()
+                .border_color(white(0.06)),
+        );
+        // Auto and Reset.
+        let auto_on = self.recipe.actions.contains(&Action::Brighten);
+        let accent = hsla(self.hue, 0.75, 0.68, 1.0);
+        let chip = |id: &'static str, text: &'static str, lit: bool| {
+            div()
+                .id(id)
+                .h(px(22.0))
+                .px(px(10.0))
+                .rounded(px(11.0))
+                .flex()
+                .items_center()
+                .text_size(px(11.0))
+                .text_color(if lit { white(0.95) } else { white(0.6) })
+                .bg(if lit { accent.opacity(0.32) } else { white(0.06) })
+                .hover(|s| s.bg(white(0.14)))
+                .cursor_pointer()
+                .child(text)
+        };
+        layer = layer.child(
+            div()
+                .absolute()
+                .left(px(x0))
+                .top(px(top - 4.0))
+                .w(px(cols as f32 * CELL_W))
+                .flex()
+                .justify_center()
+                .gap_2()
+                .child(chip("dial-auto", "☀ Auto", auto_on).on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_action(Action::Brighten, cx);
+                })))
+                .child(chip("dial-reset", "Reset", false).on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.recipe.picture.grade = recipe::Grade::default();
+                    cx.notify();
+                }))),
+        );
+        for (i, dial) in recipe::DIALS.iter().enumerate() {
+            let (col, row) = (i / rows, i % rows);
+            let cx0 = x0 + col as f32 * CELL_W + CELL_W / 2.0;
+            let cy0 = top + 36.0 + row as f32 * CELL_H + D / 2.0;
+            let v = grade.get(i);
+            let span = dial.max - dial.min;
+            let t_of = |v: f32| ((v - dial.min) / span).clamp(0.0, 1.0);
+            let (t_rest, t_now) = (t_of(dial.neutral), t_of(v));
+            let resting = (v - dial.neutral).abs() < 1e-3;
+            let lit = self.dial_hover == Some(i) || self.dial_drag.is_some_and(|d| d.0 == i);
+            let hue = (self.hue + 0.08 * i as f32).fract();
+            let glow = hsla(hue, 0.85, 0.62, 1.0);
+            let painted = canvas(|_, _, _| {}, move |_, _, window, _| {
+                let r = D / 2.0;
+                // 0..1 along the sweep → a point at radius `rr`: from the
+                // bottom left, over the top, to the bottom right.
+                let at = |t: f32, rr: f32| {
+                    let a = (225.0 - 270.0 * t).to_radians();
+                    point(px(cx0 + rr * a.cos()), px(cy0 - rr * a.sin()))
+                };
+                // The disc.
+                window.paint_quad(
+                    gpui::fill(Bounds::new(point(px(cx0 - r), px(cy0 - r)), size(px(D), px(D))), hsla(0.0, 0.0, 0.04, if lit { 0.75 } else { 0.6 }))
+                        .corner_radii(px(r))
+                        .border_widths(px(1.0))
+                        .border_color(white(if lit { 0.16 } else { 0.08 })),
+                );
+                // The ticks, a timer's: a longer one every fifth, and at rest.
+                for n in 0..=40 {
+                    let t = n as f32 / 40.0;
+                    let long = n % 5 == 0;
+                    let rest = (t - t_rest).abs() < 0.013;
+                    let (r0, r1) = (r + 3.0, r + if long || rest { 8.0 } else { 5.5 });
+                    let passed = (t - t_rest) * (t_now - t_rest) >= 0.0 && (t - t_rest).abs() <= (t_now - t_rest).abs() + 1e-4;
+                    let colour = if !resting && passed { glow.opacity(0.85) } else if rest { white(0.6) } else { white(if long { 0.3 } else { 0.16 }) };
+                    let mut tick = gpui::PathBuilder::stroke(px(if long || rest { 1.6 } else { 1.0 }));
+                    tick.move_to(at(t, r0));
+                    tick.line_to(at(t, r1));
+                    if let Ok(p) = tick.build() {
+                        window.paint_path(p, colour);
+                    }
+                }
+                // The track, then the value's arc, glowing.
+                let arc = |window: &mut Window, from: f32, to: f32, width: f32, colour: Hsla| {
+                    let (a, b) = if from <= to { (from, to) } else { (to, from) };
+                    let steps = ((b - a) * 60.0).ceil().max(1.0) as usize;
+                    let mut path = gpui::PathBuilder::stroke(px(width));
+                    for k in 0..=steps {
+                        let t = a + (b - a) * k as f32 / steps as f32;
+                        if k == 0 { path.move_to(at(t, r - 5.0)) } else { path.line_to(at(t, r - 5.0)) }
+                    }
+                    if let Ok(p) = path.build() {
+                        window.paint_path(p, colour);
+                    }
+                };
+                arc(window, 0.0, 1.0, 2.0, white(0.08));
+                if !resting {
+                    for (width, a) in [(9.0, 0.1), (5.0, 0.25), (2.2, 1.0)] {
+                        arc(window, t_rest, t_now, width, glow.opacity(a));
+                    }
+                }
+                // The bead at the value.
+                let p = at(t_now, r - 5.0);
+                let (px0, py0) = (f32::from(p.x), f32::from(p.y));
+                for (rr, c) in [(7.0, glow.opacity(if resting { 0.0 } else { 0.25 })), (3.5, if resting { white(0.55) } else { white(1.0) })] {
+                    window.paint_quad(
+                        gpui::fill(Bounds::new(point(px(px0 - rr), px(py0 - rr)), size(px(2.0 * rr), px(2.0 * rr))), c).corner_radii(px(rr)),
+                    );
+                }
+            })
+            .absolute()
+            .size_full();
+            layer = layer.child(painted);
+            // The number in the middle, the name under it.
+            layer = layer.child(
+                div()
+                    .absolute()
+                    .left(px(cx0 - D / 2.0))
+                    .top(px(cy0 - 8.0))
+                    .w(px(D))
+                    .flex()
+                    .justify_center()
+                    .text_size(px(10.5))
+                    .text_color(if resting { white(0.45) } else { white(0.95) })
+                    .child(dial.show(i, v)),
+            );
+            layer = layer.child(
+                div()
+                    .absolute()
+                    .left(px(cx0 - CELL_W / 2.0))
+                    .top(px(cy0 + D / 2.0 + 6.0))
+                    .w(px(CELL_W))
+                    .flex()
+                    .justify_center()
+                    .text_size(px(10.5))
+                    .text_color(if lit { white(0.9) } else { white(0.55) })
+                    .child(dial.label),
+            );
+            let (min, max, neutral) = (dial.min, dial.max, dial.neutral);
+            layer = layer.child(
+                div()
+                    .id(("dial", i))
+                    .absolute()
+                    .left(px(cx0 - D / 2.0 - 6.0))
+                    .top(px(cy0 - D / 2.0 - 6.0))
+                    .size(px(D + 12.0))
+                    .rounded_full()
+                    .cursor(gpui::CursorStyle::ResizeUpDown)
+                    .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                        this.dial_hover = if *over { Some(i) } else { this.dial_hover.filter(|h| *h != i) };
+                        cx.notify();
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.dial_drag = Some((i, f32::from(ev.position.y), this.recipe.picture.grade.get(i)));
+                            cx.notify();
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        if ev.click_count() >= 2 {
+                            this.recipe.picture.grade.set(i, neutral);
+                            this.dial_drag = None;
+                        }
+                        cx.notify();
+                    }))
+                    .on_scroll_wheel(cx.listener(move |this, ev: &gpui::ScrollWheelEvent, _, cx| {
+                        let dy = f32::from(ev.delta.pixel_delta(px(20.0)).y);
+                        let g = &mut this.recipe.picture.grade;
+                        g.set(i, g.get(i) - dy * (max - min) / 600.0);
+                        this.chrome_at = Instant::now();
+                        cx.notify();
+                    })),
+            );
+        }
+        Some(layer.into_any_element())
+    }
+
+    /// Reframe's frame, resized from a corner to the pointer at `q` (on
+    /// screen): its shape kept, the opposite corner where it was, and all of
+    /// it on the picture.
+    fn resize_frame(&mut self, r: &Resize, (qx, qy): (f32, f32)) {
+        use recipe::Turn;
+        let (ax, ay) = r.anchor;
+        let s = ((qx - ax).abs() / r.full.0).max((qy - ay).abs() / r.full.1).clamp(recipe::FRAME_MIN, 1.0);
+        let (w, h) = (r.full.0 * s, r.full.1 * s);
+        let (gx, gy, gw, gh) = r.video;
+        let x = (if qx < ax { ax - w } else { ax }).clamp(gx, (gx + gw - w).max(gx));
+        let y = (if qy < ay { ay - h } else { ay }).clamp(gy, (gy + gh - h).max(gy));
+        // On screen → the picture as shown → the picture before turning.
+        let k = r.per_px;
+        let (dx, dy, dw, dh) = ((x - gx) * k, (y - gy) * k, w * k, h * k);
+        let (sw, sh) = (r.source.0 as f32, r.source.1 as f32);
+        let (fx, fy, fw, fh) = match r.turn {
+            None => (dx, dy, dw, dh),
+            Some(Turn::Right) => (dy, sh - dx - dw, dh, dw),
+            Some(Turn::Left) => (sw - dy - dh, dx, dh, dw),
+            Some(Turn::Half) => (sw - dx - dw, sh - dy - dh, dw, dh),
+            Some(Turn::Mirror) => (sw - dx - dw, dy, dw, dh),
+        };
+        let at = |pos: f32, free: f32| if free > 1.0 { (pos / free).clamp(0.0, 1.0) } else { 0.5 };
+        let p = &mut self.recipe.picture;
+        p.frame_size = s;
+        p.frame_at = (at(fx, sw - fw), at(fy, sh - fh));
     }
 
     /// Before and after, split where the pointer is.
@@ -4424,44 +5051,12 @@ impl Studio {
     /// row of pills (heard at once while it plays), and the EQ: a curve with
     /// a point per band. Drag a point (it turns the EQ on); scroll on it for
     /// a wider or narrower band; double-click to flatten it.
-    fn sound_desk(&self, w: f32, h: f32, tk: f32, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    fn sound_desk(&self, w: f32, _h: f32, tk: f32, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let m = self.single_timed().filter(|m| m.has_audio && m.kind != Kind::Image)?;
         let video = m.kind == Kind::Video;
-        let accent = hsla(self.hue, 0.7, 0.68, 1.0);
         if video && !self.sound_open {
-            // Closed: just its switch, above the timeline's right end.
-            let (_, strip_y, _) = theatre_strip(w, h);
-            return Some(
-                div()
-                    .id("sound-open")
-                    .absolute()
-                    .right(px(40.0))
-                    .top(px(strip_y - 40.0))
-                    .h(px(26.0))
-                    .px_3()
-                    .rounded(px(13.0))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .bg(hsla(0.0, 0.0, 0.04, 0.7))
-                    .border_1()
-                    .border_color(white(0.14))
-                    .text_size(px(11.5))
-                    .text_color(white(0.75))
-                    .opacity(tk)
-                    .occlude()
-                    // Anything that blocks what's beneath it must take dropped files too.
-                    .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_files(paths.paths().to_vec(), cx)))
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(accent.opacity(0.8)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sound_open = true;
-                        cx.notify();
-                    }))
-                    .child("♪ Sound")
-                    .child(div().text_color(white(0.35)).child("S"))
-                    .into_any_element(),
-            );
+            // Closed: its button is with Colour's (`theatre_buttons`).
+            return None;
         }
         let (desk_y, (ex, ey, ew, eh)) = self.desk_geometry();
         let accent = hsla(self.hue, 0.7, 0.68, 1.0);
@@ -4792,9 +5387,14 @@ impl Studio {
         for (i, task) in batch.tasks.iter().enumerate().skip(start) {
             let name = task.input.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let green = hsla(0.38, 0.6, 0.65, 1.0);
+            // How far along, kept apart so a long recipe never hides it.
+            let percent = match &task.state {
+                State::Running(Some(p)) => Some(format!("{:.0}%", p * 100.0)),
+                _ => None,
+            };
             let (status, color): (String, Hsla) = match &task.state {
                 State::Waiting => ("waiting".into(), white(0.3)),
-                State::Running(Some(p)) => (format!("{} · {:.0}%", task.action.label(), p * 100.0), white(0.7)),
+                State::Running(Some(_)) => (task.action.label(), white(0.7)),
                 State::Running(None) => (format!("{}…", task.action.label()), white(0.7)),
                 State::Done(out) => {
                     if matches!(task.action, Job::Send(_)) {
@@ -4859,7 +5459,17 @@ impl Studio {
                     })
                     .child(mini)
                     .child(div().w(px(230.0)).truncate().text_size(px(12.5)).text_color(white(0.55)).child(name))
-                    .child(div().w(px(380.0)).truncate().text_size(px(12.5)).text_color(color).child(status))
+                    .child(
+                        div()
+                            .w(px(380.0))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(12.5))
+                            .text_color(color)
+                            .child(div().flex_1().min_w_0().truncate().child(status))
+                            .children(percent.map(|p| div().flex_none().text_color(white(0.9)).child(p))),
+                    )
                     // Stop it (or, waiting, never start it).
                     .child(
                         div()

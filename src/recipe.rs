@@ -336,12 +336,14 @@ pub enum Action {
     Speed,
     /// A gentle lift for dark footage.
     Brighten,
+    /// Exposure, contrast, warmth … the user's own, on dials.
+    Colour,
     /// In from black and out to black, the sound too.
     Fade,
 }
 
 /// In the order of the column's slots.
-pub const ACTIONS: [Action; 14] = [
+pub const ACTIONS: [Action; 15] = [
     Action::Tighten,
     Action::Captions,
     Action::Stabilise,
@@ -349,6 +351,7 @@ pub const ACTIONS: [Action; 14] = [
     Action::Reframe,
     Action::Speed,
     Action::Brighten,
+    Action::Colour,
     Action::Fade,
     Action::LevelVoices,
     Action::Normalise,
@@ -374,6 +377,7 @@ impl Action {
             Action::Reframe => "reframe",
             Action::Speed => "speed",
             Action::Brighten => "brighten",
+            Action::Colour => "colour",
             Action::Fade => "fade",
         }
     }
@@ -393,6 +397,7 @@ impl Action {
             Action::Reframe => "Reframe",
             Action::Speed => "Speed",
             Action::Brighten => "Brighten",
+            Action::Colour => "Colour",
             Action::Fade => "Fade in and out",
         }
     }
@@ -413,6 +418,7 @@ impl Action {
             Action::Reframe => "reframed",
             Action::Speed => "sped up",
             Action::Brighten => "brightened",
+            Action::Colour => "colour graded",
             Action::Fade => "faded in and out",
         }
     }
@@ -433,6 +439,7 @@ impl Action {
             Action::Reframe => "▣",
             Action::Speed => "»",
             Action::Brighten => "☀",
+            Action::Colour => "◍",
             Action::Fade => "◌",
         }
     }
@@ -452,6 +459,7 @@ impl Action {
             Action::Reframe => "click or scroll the chip for the shape · drag the frame over the video (Space)",
             Action::Speed => "click or scroll the chip for how fast · voices keep their pitch · captions follow",
             Action::Brighten => "a gentle lift for dark footage, worked out from the picture",
+            Action::Colour => "exposure, contrast, warmth and more · on dials over the video (Space)",
             Action::Fade => "half a second in from black and out to black · the sound too",
         }
     }
@@ -472,6 +480,7 @@ impl Action {
             Action::Reframe => "reframed",
             Action::Speed => "speed",
             Action::Brighten => "brighter",
+            Action::Colour => "graded",
             Action::Fade => "faded",
         }
     }
@@ -508,6 +517,7 @@ impl Action {
             Action::Reframe => has("crop"),
             Action::Speed => has("setpts") && has("atempo"),
             Action::Brighten => has("eq") && has("signalstats"),
+            Action::Colour => has("eq") && has("colorchannelmixer"),
             Action::Fade => has("fade") && has("afade"),
             _ => true,
         }
@@ -520,7 +530,7 @@ impl Action {
 
     /// Changes only the picture.
     pub fn is_picture(self) -> bool {
-        matches!(self, Action::Stabilise | Action::Turn | Action::Reframe | Action::Brighten)
+        matches!(self, Action::Stabilise | Action::Turn | Action::Reframe | Action::Brighten | Action::Colour)
     }
 
     /// Has one inline choice, cycled in its droplet.
@@ -548,6 +558,7 @@ impl Action {
             "hum" => Some(Action::RemoveHum),
             "level-voices" | "levelvoices" => Some(Action::LevelVoices),
             "stabilize" | "steady" => Some(Action::Stabilise),
+            "color" | "grade" => Some(Action::Colour),
             _ => ACTIONS.into_iter().find(|a| a.id() == s),
         }
     }
@@ -708,12 +719,152 @@ pub struct PictureSettings {
     /// Where Reframe's frame sits, 0..1 across the room it has (0.5: the
     /// middle), in the picture as it's shown before turning.
     pub frame_at: (f32, f32),
+    /// How big the frame is: 1 = as big as fits, down to `FRAME_MIN`.
+    pub frame_size: f32,
     pub speed: Speed,
+    pub grade: Grade,
 }
+
+/// The smallest Reframe's frame gets (of as big as fits).
+pub const FRAME_MIN: f32 = 0.15;
 
 impl Default for PictureSettings {
     fn default() -> Self {
-        PictureSettings { turn: Turn::default(), aspect: None, frame_at: (0.5, 0.5), speed: Speed::default() }
+        PictureSettings {
+            turn: Turn::default(),
+            aspect: None,
+            frame_at: (0.5, 0.5),
+            frame_size: 1.0,
+            speed: Speed::default(),
+            grade: Grade::default(),
+        }
+    }
+}
+
+/// Colour's dials. Each is neutral at its default.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grade {
+    /// Stops, −2..2.
+    pub exposure: f32,
+    /// Added to the brightness, −0.25..0.25.
+    pub brightness: f32,
+    /// 0.5..1.6.
+    pub contrast: f32,
+    /// The middle tones, −1..1 (gamma 2^v: up is lighter).
+    pub midtones: f32,
+    /// 0..2.
+    pub saturation: f32,
+    /// Cooler … warmer, −1..1.
+    pub warmth: f32,
+    /// Greener … pinker, −1..1.
+    pub tint: f32,
+    /// Darker edges, 0..1.
+    pub vignette: f32,
+}
+
+impl Default for Grade {
+    fn default() -> Self {
+        Grade { exposure: 0.0, brightness: 0.0, contrast: 1.0, midtones: 0.0, saturation: 1.0, warmth: 0.0, tint: 0.0, vignette: 0.0 }
+    }
+}
+
+/// One of Colour's dials: its name, its range, where it rests.
+pub struct Dial {
+    pub label: &'static str,
+    pub min: f32,
+    pub max: f32,
+    pub neutral: f32,
+}
+
+impl Dial {
+    /// Its value as it's written on the dial.
+    pub fn show(&self, i: usize, v: f32) -> String {
+        match i {
+            0 => format!("{v:+.1} EV"),
+            2 | 4 => format!("{:.0}%", v * 100.0),
+            7 => format!("{:.0}", v * 100.0),
+            _ => format!("{:+.0}", v * 100.0 / self.max),
+        }
+        .replace("+0 ", "0 ")
+        .replace("-0", "0")
+    }
+}
+
+pub const DIALS: [Dial; 8] = [
+    Dial { label: "Exposure", min: -2.0, max: 2.0, neutral: 0.0 },
+    Dial { label: "Brightness", min: -0.25, max: 0.25, neutral: 0.0 },
+    Dial { label: "Contrast", min: 0.5, max: 1.6, neutral: 1.0 },
+    Dial { label: "Midtones", min: -1.0, max: 1.0, neutral: 0.0 },
+    Dial { label: "Saturation", min: 0.0, max: 2.0, neutral: 1.0 },
+    Dial { label: "Warmth", min: -1.0, max: 1.0, neutral: 0.0 },
+    Dial { label: "Tint", min: -1.0, max: 1.0, neutral: 0.0 },
+    Dial { label: "Vignette", min: 0.0, max: 1.0, neutral: 0.0 },
+];
+
+impl Grade {
+    pub fn get(&self, i: usize) -> f32 {
+        [self.exposure, self.brightness, self.contrast, self.midtones, self.saturation, self.warmth, self.tint, self.vignette][i]
+    }
+
+    pub fn set(&mut self, i: usize, v: f32) {
+        let d = &DIALS[i];
+        let v = v.clamp(d.min, d.max);
+        match i {
+            0 => self.exposure = v,
+            1 => self.brightness = v,
+            2 => self.contrast = v,
+            3 => self.midtones = v,
+            4 => self.saturation = v,
+            5 => self.warmth = v,
+            6 => self.tint = v,
+            _ => self.vignette = v,
+        }
+    }
+
+    pub fn is_neutral(&self) -> bool {
+        (0..DIALS.len()).all(|i| (self.get(i) - DIALS[i].neutral).abs() < 1e-3)
+    }
+
+    /// eq's gamma for the midtones.
+    pub fn gamma(&self) -> f32 {
+        2f32.powf(self.midtones)
+    }
+
+    /// Red, green and blue gains for warmth and tint.
+    pub fn gains(&self) -> [f32; 3] {
+        [1.0 + 0.12 * self.warmth, 1.0 - 0.08 * self.tint, 1.0 - 0.12 * self.warmth]
+    }
+
+    /// The vignette filter's lens angle.
+    pub fn angle(&self) -> f32 {
+        self.vignette * 1.2
+    }
+
+    /// ffmpeg's filters: exposure, eq, the channel mixer, the vignette
+    /// (each only if it does something).
+    pub fn filters(&self) -> Vec<String> {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        let mut v = Vec::new();
+        if !near(self.exposure, 0.0) && crate::hw::has_filter("exposure") {
+            v.push(format!("exposure=exposure={:.3}", self.exposure));
+        }
+        if !(near(self.brightness, 0.0) && near(self.contrast, 1.0) && near(self.midtones, 0.0) && near(self.saturation, 1.0)) {
+            v.push(format!(
+                "eq=contrast={:.3}:brightness={:.3}:gamma={:.3}:saturation={:.3}",
+                self.contrast,
+                self.brightness,
+                self.gamma(),
+                self.saturation
+            ));
+        }
+        if !(near(self.warmth, 0.0) && near(self.tint, 0.0)) {
+            let [r, g, b] = self.gains();
+            v.push(format!("colorchannelmixer=rr={r:.3}:gg={g:.3}:bb={b:.3}"));
+        }
+        if self.vignette > 1e-3 && crate::hw::has_filter("vignette") {
+            v.push(format!("vignette=angle={:.4}", self.angle()));
+        }
+        v
     }
 }
 
@@ -959,7 +1110,9 @@ impl Recipe {
             ratio = 1.0 / ratio;
         }
         let even = |v: f64| ((v / 2.0).floor() * 2.0).max(2.0) as u32;
-        let (fw, fh) = if w / h > ratio { (even(h * ratio), even(h)) } else { (even(w), even(w / ratio)) };
+        let size = self.picture.frame_size.clamp(FRAME_MIN, 1.0) as f64;
+        let (fw, fh) = if w / h > ratio { (h * ratio, h) } else { (w, w / ratio) };
+        let (fw, fh) = (even(fw * size).min(m.width.max(2)), even(fh * size).min(m.height.max(2)));
         let (fx, fy) = self.picture.frame_at;
         let x = even((w - fw as f64) * fx.clamp(0.0, 1.0) as f64 + 1.0) .min(m.width.saturating_sub(fw));
         let y = even((h - fh as f64) * fy.clamp(0.0, 1.0) as f64 + 1.0).min(m.height.saturating_sub(fh));
@@ -982,7 +1135,10 @@ impl Recipe {
         if m.kind != Kind::Video {
             return;
         }
+        // After the shrink: Stabilise, Brighten, Colour. Before it: the
+        // crop and the turn (they need the picture's own pixels).
         let mut v = Vec::new();
+        let mut frame = Vec::new();
         if active.contains(&Action::Stabilise) {
             let vidstab = crate::hw::has_filter("vidstabdetect") && crate::hw::has_filter("vidstabtransform");
             match steady.filter(|_| vidstab) {
@@ -1001,21 +1157,24 @@ impl Recipe {
         if active.contains(&Action::Reframe) {
             let (x, y, w, h) = self.frame(m);
             if (w, h) != (m.width, m.height) {
-                v.push(format!("crop={w}:{h}:{x}:{y}"));
+                frame.push(format!("crop={w}:{h}:{x}:{y}"));
             }
         }
         let turn = active.contains(&Action::Turn).then_some(self.picture.turn);
         let look = look.filter(|l| active.contains(&Action::Brighten) && !l.is_none());
+        let grade = if active.contains(&Action::Colour) { self.picture.grade.filters() } else { Vec::new() };
         // Only turned, and otherwise copied: the tag says which way up.
-        let tag_only = v.is_empty() && look.is_none() && prep.plain() && self.output_for(m) == Some(Output::Mp4) && copyable(m);
+        let tag_only = v.is_empty() && frame.is_empty() && look.is_none() && grade.is_empty() && prep.plain() && self.output_for(m) == Some(Output::Mp4) && copyable(m);
         match turn {
             Some(t) if tag_only => prep.turn_tag = Some((m.rotation + t.degrees(), t == Turn::Mirror)),
-            Some(t) => v.push(t.filter().into()),
+            Some(t) => frame.push(t.filter().into()),
             None => {}
         }
         if let Some(l) = look {
             v.push(l.filter());
         }
+        v.extend(grade);
+        prep.frame = frame;
         prep.picture = v;
     }
 
@@ -1251,7 +1410,11 @@ pub struct Prepared {
     pub subs: Option<PathBuf>,
     /// The sound's own chain (after the cut), Normalise last.
     pub sound: Vec<String>,
-    /// The picture actions' filters (after the cut, before the speed).
+    /// Reframe's crop and Turn: on the picture as it is, before it's
+    /// shrunk to the output's size.
+    pub frame: Vec<String>,
+    /// The other picture actions (Stabilise, Brighten, Colour): after the
+    /// shrink, on as few pixels as the result has.
     pub picture: Vec<String>,
     /// Stabilise's first look: a pass of its own before the others.
     pub detect: Option<String>,
@@ -1268,6 +1431,7 @@ impl Prepared {
         self.timeline.spans.is_none()
             && self.timeline.speed == 1.0
             && self.subs.is_none()
+            && self.frame.is_empty()
             && self.picture.is_empty()
             && self.fade.is_none()
     }
@@ -1342,7 +1506,7 @@ pub fn sound_only(tl: &Timeline, chain: Vec<String>) -> (Option<String>, Vec<Str
     wire(tl, None, Some(chain))
 }
 
-fn atempo(speed: f64) -> String {
+pub fn atempo(speed: f64) -> String {
     // atempo takes 0.5..2 per step; chain steps beyond that.
     let mut left = speed;
     let mut steps = Vec::new();
@@ -1364,8 +1528,14 @@ fn atempo(speed: f64) -> String {
 pub fn passes(output: Output, m: &Media, prep: &Prepared, secs: f64, passlog: &Path, route: Route) -> Vec<Pass> {
     let tl = &prep.timeline;
     let sound = m.has_audio;
-    // The picture actions, the speed, the fades; then the captions.
-    let mut picture: Vec<String> = prep.picture.clone();
+    // The crop and the turn; the shrink to the output's size; then the
+    // other picture actions, the speed, the fades and the captions, all on
+    // the result's pixels (a 4K source has four times as many).
+    let scale = output_scale(output, m, secs, route);
+    let mut picture: Vec<String> = prep.frame.clone();
+    picture.extend(scale.clone());
+    let before_steady = picture.clone();
+    picture.extend(prep.picture.iter().cloned());
     if tl.speed != 1.0 {
         picture.push(format!("setpts=PTS/{:.4}", tl.speed));
     }
@@ -1382,7 +1552,10 @@ pub fn passes(output: Output, m: &Media, prep: &Prepared, secs: f64, passlog: &P
     let one = |graph: Option<String>, args: Vec<String>| vec![Pass { graph, args, input: Vec::new() }];
     // Stabilise looks at the (cut) picture first, in a pass of its own.
     let detect = prep.detect.as_ref().filter(|_| output != Output::Webp && !matches!(output, Output::Sound(_))).map(|d| {
-        let (graph, mut args) = wire(tl, Some(vec![d.clone()]), None);
+        // It must see the same pictures Stabilise's second look will.
+        let mut v = before_steady.clone();
+        v.push(d.clone());
+        let (graph, mut args) = wire(tl, Some(v), None);
         args.extend(s(&["-an", "-f", "null"]));
         Pass { graph, args, input: Vec::new() }
     });
@@ -1393,6 +1566,21 @@ pub fn passes(output: Output, m: &Media, prep: &Prepared, secs: f64, passlog: &P
     passes
 }
 
+/// The output's own shrink (and frame rate): None if it keeps the size.
+fn output_scale(output: Output, m: &Media, secs: f64, route: Route) -> Option<String> {
+    match output {
+        Output::Loop => Some("fps=12,scale='min(480,iw)':-2:flags=lanczos".into()),
+        o => match o.plan()? {
+            Plan::Quality { max_side, fps, .. } => Some(verbs::video_filter(max_side, fps, route)),
+            Plan::Size { bytes, max_side, audio_kbps } => {
+                let audio_kbps = if m.has_audio { audio_kbps } else { 0 };
+                let (side, _) = verbs::size_plan(bytes, secs, max_side, audio_kbps, m);
+                Some(verbs::video_filter(side, Some(30), Route::Software))
+            }
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn passes_after(
     output: Output,
@@ -1401,7 +1589,7 @@ fn passes_after(
     secs: f64,
     passlog: &Path,
     route: Route,
-    mut picture: Vec<String>,
+    picture: Vec<String>,
     voice: Vec<String>,
     sound: bool,
     one: impl Fn(Option<String>, Vec<String>) -> Vec<Pass>,
@@ -1420,7 +1608,6 @@ fn passes_after(
             one(graph, args)
         }
         Output::Loop => {
-            picture.push("fps=12,scale='min(480,iw)':-2:flags=lanczos".into());
             let (graph, mut args) = wire(tl, Some(picture), None);
             args.extend(s(&["-an", "-c:v", "libwebp_anim", "-loop", "0", "-quality", "70"]));
             one(graph, args)
@@ -1463,8 +1650,7 @@ fn passes_after(
             one(graph, args)
         }
         o => match o.plan().expect("a preset") {
-            Plan::Quality { codec, crf, max_side, fps, audio_kbps } => {
-                picture.push(verbs::video_filter(max_side, fps, route));
+            Plan::Quality { codec, crf, audio_kbps, .. } => {
                 let (graph, mut args) = wire(tl, Some(picture), sound.then_some(voice));
                 args.extend(match codec {
                     Codec::H264 if route.on_card() => verbs::nvenc(crf, route),
@@ -1479,8 +1665,7 @@ fn passes_after(
             }
             Plan::Size { bytes, max_side, audio_kbps } => {
                 let audio_kbps = if sound { audio_kbps } else { 0 };
-                let (side, video_kbps) = verbs::size_plan(bytes, secs, max_side, audio_kbps, m);
-                picture.push(verbs::video_filter(side, Some(30), Route::Software));
+                let (_, video_kbps) = verbs::size_plan(bytes, secs, max_side, audio_kbps, m);
                 let log = passlog.to_string_lossy().into_owned();
                 let common = |pass: &str| {
                     let mut a = s(&["-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p"]);
@@ -1589,7 +1774,7 @@ mod tests {
     }
 
     #[test]
-    fn the_graph_cuts_then_captions_then_scales() {
+    fn the_graph_cuts_then_scales_then_captions() {
         let m = Media {
             path: "/x/clip.mov".into(),
             kind: Kind::Video,
@@ -1611,7 +1796,7 @@ mod tests {
         let p = passes(Output::WhatsApp, &m, &prep, 5.0, Path::new("/tmp/log"), Route::Software);
         let g = p[0].graph.as_deref().unwrap();
         let (cut, subs, scale) = (g.find("concat").unwrap(), g.find("subtitles").unwrap(), g.find("scale=").unwrap());
-        assert!(cut < subs && subs < scale, "{g}");
+        assert!(cut < scale && scale < subs, "captions are drawn on the result's pixels: {g}");
         assert!(g.contains("[aout]") && p[0].args.contains(&"[vout]".to_string()));
         // Email's first pass leaves the sound out of the graph entirely.
         let p = passes(Output::Email, &m, &prep, 5.0, Path::new("/tmp/log"), Route::Software);
@@ -1683,8 +1868,12 @@ mod tests {
         assert!(p[0].args.join(" ").contains("vidstabdetect"));
         let vf = p[1].args.join(" ");
         let at = |what: &str| vf.find(what).unwrap_or_else(|| panic!("{what} in {vf}"));
-        assert!(at("vidstabtransform") < at("crop=606:1080:658:0") && at("crop") < at("hflip") && at("hflip") < at("eq=gamma"));
-        assert!(at("eq=gamma") < at("setpts=PTS/2") && at("setpts") < at("fade=t=in") && at("fade=t=out:st=4.500") < at("scale"));
+        // Cut and turned on the picture's own pixels, then shrunk; the rest
+        // on the result's.
+        assert!(at("crop=606:1080:658:0") < at("hflip") && at("hflip") < at("scale") && at("scale") < at("vidstabtransform"));
+        assert!(at("vidstabtransform") < at("eq=gamma") && at("eq=gamma") < at("setpts=PTS/2") && at("setpts") < at("fade=t=in"));
+        let detect = p[0].args.join(" ");
+        assert!(detect.find("scale").unwrap() < detect.find("vidstabdetect").unwrap(), "Stabilise looks at the shrunk picture: {detect}");
         assert!(vf.contains("afade=t=out:st=4.500") && vf.contains("atempo=2"), "{vf}");
         // Only turned, and otherwise a copy: the tag does it, the picture is copied.
         let r = Recipe::parse("mp4+turn").unwrap();
@@ -1696,6 +1885,37 @@ mod tests {
         // Just the sound: no picture actions; speed and fades still.
         assert!(Action::Stabilise.conflict(Some(Output::Sound(SoundFormat::Mp3))).is_some());
         assert!(Action::Speed.conflict(Some(Output::Sound(SoundFormat::Mp3))).is_none());
+    }
+
+    #[test]
+    fn colour_comes_after_brighten_and_only_what_moved() {
+        let g = Grade { exposure: 0.5, warmth: 0.5, ..Grade::default() };
+        let f = g.filters();
+        assert!(f[0].starts_with("exposure=exposure=0.500") && f[1].starts_with("colorchannelmixer=rr=1.060:gg=1.000:bb=0.940"), "{f:?}");
+        assert!(Grade::default().filters().is_empty() && Grade::default().is_neutral());
+        let mut r = Recipe::parse("good+brighten+colour+reframe").unwrap();
+        r.picture.grade = g;
+        r.picture.frame_size = 0.5;
+        let m = Media {
+            path: "/x/clip.mp4".into(),
+            kind: Kind::Video,
+            duration: 10.0,
+            size: 1,
+            width: 1920,
+            height: 1080,
+            video_codec: Some("h264".into()),
+            audio_codec: None,
+            has_audio: false,
+            rotated: false,
+            rotation: 0.0,
+        };
+        // Half size: a 9:16 frame 302×540, still in the middle.
+        assert_eq!(r.frame(&m), (810, 270, 302, 540));
+        let mut prep = Prepared::default();
+        r.picture_into(&mut prep, &r.active(&m), &m, None, Some(Look::from_light(0.2, 0.4)));
+        let v = prep.picture.join(",");
+        assert!(prep.frame.join(",").starts_with("crop"), "{:?}", prep.frame);
+        assert!(v.find("eq=gamma").unwrap() < v.find("exposure").unwrap(), "{v}");
     }
 
     #[test]

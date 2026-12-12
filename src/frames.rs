@@ -7,6 +7,101 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
 
+/// How the theatre shows a frame, as the picture actions will make it:
+/// Brighten's lift, Colour's grade, then turned.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Styling {
+    pub turn: Option<crate::recipe::Turn>,
+    pub look: Option<crate::recipe::Look>,
+    pub grade: Option<crate::recipe::Grade>,
+    /// The vignette's middle and reach, as parts of the frame (x, y, and
+    /// the half diagonal in pixels over the frame's width): the reframed
+    /// picture's, since the vignette comes after the crop.
+    pub vignette_box: (f32, f32, f32, f32),
+}
+
+impl Styling {
+    fn is_plain(&self) -> bool {
+        self.turn.is_none() && self.look.is_none() && self.grade.is_none()
+    }
+}
+
+/// The colour work of `Styling`, ready per pixel: as ffmpeg's filters do
+/// it, in their order (eq on the brightness with the colour around it
+/// scaled; exposure as a gain; the mixer's gains; the vignette's cos⁴).
+struct Tone {
+    look: Option<(Vec<f32>, f32)>,
+    exposure: f32,
+    eq: Option<(Vec<f32>, f32)>,
+    gains: [f32; 3],
+    vignette: Option<(f32, f32, f32, f32, f32)>,
+    aspect: f32,
+}
+
+/// eq's curve on the brightness (0..255 in, 0..255 out).
+fn eq_curve(contrast: f32, brightness: f32, gamma: f32) -> Vec<f32> {
+    (0..256)
+        .map(|i| {
+            let v = (i as f32 / 255.0 - 0.5) * contrast + 0.5 + brightness;
+            if v <= 0.0 { 0.0 } else { (v.powf(1.0 / gamma) * 255.0).min(255.0) }
+        })
+        .collect()
+}
+
+impl Tone {
+    fn new(s: &Styling) -> Tone {
+        let look = s.look.map(|l| (eq_curve(l.contrast, 0.0, l.gamma), l.saturation));
+        let g = s.grade.unwrap_or_default();
+        let eq = s.grade.map(|g| (eq_curve(g.contrast, g.brightness, g.gamma()), g.saturation));
+        let (x, y, reach, aspect) = s.vignette_box;
+        Tone {
+            look,
+            exposure: 2f32.powf(g.exposure),
+            eq,
+            gains: g.gains(),
+            vignette: (g.vignette > 1e-3).then_some((x, y, reach, g.angle(), 0.0)),
+            aspect,
+        }
+    }
+
+    fn apply(&self, px: &mut [u8], fx: f32, fy: f32) {
+        let mut c = [px[0] as f32, px[1] as f32, px[2] as f32];
+        let lift = |c: &mut [f32; 3], curve: &[f32], sat: f32| {
+            let luma = (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]).clamp(0.0, 255.0);
+            let to = curve[luma as usize];
+            for v in c.iter_mut() {
+                *v = to + (*v - luma) * sat;
+            }
+        };
+        if let Some((curve, sat)) = &self.look {
+            lift(&mut c, curve, *sat);
+        }
+        if self.exposure != 1.0 {
+            for v in c.iter_mut() {
+                *v = (*v * self.exposure).clamp(0.0, 255.0);
+            }
+        }
+        if let Some((curve, sat)) = &self.eq {
+            lift(&mut c, curve, *sat);
+        }
+        for (v, g) in c.iter_mut().zip(self.gains) {
+            *v *= g;
+        }
+        if let Some((x, y, reach, angle, _)) = self.vignette {
+            // Distance from the middle, over the half diagonal (both in
+            // widths of the frame, so circles stay round).
+            let d = ((fx - x).powi(2) + ((fy - y) / self.aspect).powi(2)).sqrt() / reach;
+            let k = if d >= 1.0 { 0.0 } else { (angle * d).cos().powi(4) };
+            for v in c.iter_mut() {
+                *v *= k;
+            }
+        }
+        for (p, v) in px.iter_mut().zip(c) {
+            *p = v.clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
 /// A decoded still, RGB, 8 bits a channel.
 #[derive(Clone)]
 pub struct Picture {
@@ -24,6 +119,70 @@ impl Picture {
         }
         let buffer = image::RgbaImage::from_raw(self.w as u32, self.h as u32, bgra).expect("picture size");
         Arc::new(gpui::RenderImage::new(vec![image::Frame::new(buffer)]))
+    }
+
+    /// For gpui, as it will be made (see `Styling`).
+    pub fn render_styled(&self, style: &Styling) -> Arc<gpui::RenderImage> {
+        if style.is_plain() {
+            return self.render_image();
+        }
+        let (w, h, out) = self.styled_bgra(style);
+        let buffer = image::RgbaImage::from_raw(w as u32, h as u32, out).expect("picture size");
+        Arc::new(gpui::RenderImage::new(vec![image::Frame::new(buffer)]))
+    }
+
+    /// The pixels of `render_styled`, BGRA: (width, height, pixels). The
+    /// colour is worked a band of rows per thread; then it's turned.
+    pub fn styled_bgra(&self, style: &Styling) -> (usize, usize, Vec<u8>) {
+        use crate::recipe::Turn;
+        let (w, h) = (self.w, self.h);
+        let mut rgb = self.rgb.clone();
+        if style.look.is_some() || style.grade.is_some() {
+            let tone = Tone::new(style);
+            let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+            let rows = h.div_ceil(threads).max(1);
+            std::thread::scope(|scope| {
+                for (n, band) in rgb.chunks_mut(rows * w * 3).enumerate() {
+                    let tone = &tone;
+                    scope.spawn(move || {
+                        for (r, row) in band.chunks_mut(w * 3).enumerate() {
+                            let y = n * rows + r;
+                            for (x, px) in row.chunks_exact_mut(3).enumerate() {
+                                tone.apply(px, x as f32 / w as f32, y as f32 / h as f32);
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        let (ow, oh) = if style.turn.is_some_and(Turn::sideways) { (h, w) } else { (w, h) };
+        let mut out = vec![0u8; ow * oh * 4];
+        // Each output row gathers its pixels from where they were, a band
+        // of rows per thread.
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+        let rows = oh.div_ceil(threads).max(1);
+        let rgb = &rgb;
+        std::thread::scope(|scope| {
+            for (n, band) in out.chunks_mut(rows * ow * 4).enumerate() {
+                scope.spawn(move || {
+                    for (r, row) in band.chunks_mut(ow * 4).enumerate() {
+                        let dy = n * rows + r;
+                        for (dx, px) in row.chunks_exact_mut(4).enumerate() {
+                            let (x, y) = match style.turn {
+                                None => (dx, dy),
+                                Some(Turn::Right) => (dy, h - 1 - dx),
+                                Some(Turn::Left) => (w - 1 - dy, dx),
+                                Some(Turn::Half) => (w - 1 - dx, h - 1 - dy),
+                                Some(Turn::Mirror) => (w - 1 - dx, dy),
+                            };
+                            let i = (y * w + x) * 3;
+                            px.copy_from_slice(&[rgb[i + 2], rgb[i + 1], rgb[i], 255]);
+                        }
+                    }
+                });
+            }
+        });
+        (ow, oh, out)
     }
 
     /// Bilinear sample at (x, y) in pixels, clamped at the edges; 0..1.

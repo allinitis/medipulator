@@ -1,7 +1,7 @@
 # Medipulator: project status
 
 
-*Last updated: 13 December 2026 (phase 3: picture actions)*
+*Last updated: 13 December 2026 (effects on the result's pixels: 5.6× faster on 4K)*
 
 A gentle front end to ffmpeg, in Rust + GPUI. The soap bubble is copied from Dictate (`src/bubble.rs`) and allowed to drift; it gained a glowing progress liquid (`Params::fill`) and a picture seen through it like a lens (`Params::inside`).
 
@@ -284,6 +284,93 @@ The user's brief: the old columns mixed outputs, content changes and side files,
 
 **Not done / to decide:** README still describes "For… / Into…" (wait until the screen is settled, then new screenshots). The "more" droplet opens downwards and could cover the filmstrip if a column ever has many items (phase 2/3 will add ~11 actions). The bubble's grow/shrink doesn't apply in the compare/card view.
 
+## Effects on the result's pixels: 5.6× faster on 4K (13 Dec)
+
+The user asked whether processing could use the graphics card. It already does at both ends: the card decodes (`-hwaccel cuda`) and encodes (`h264_nvenc`). During their 4K render the card was 3% busy while ffmpeg used ~5 processor cores. The filters were the cost: every effect ran on the full 3840×2160 picture, and the shrink to 1920 came last.
+
+- **New order** (`recipe::passes`):
+  - `Prepared.frame` (Reframe's crop, Turn) is applied first, on the picture's own pixels.
+  - Then the output's shrink and frame rate (`output_scale`, taken out of each output's branch).
+  - Then `Prepared.picture` (Stabilise, Brighten, Colour), Speed, the fades and the captions, all on the result's pixels.
+  - Stabilise's first look sees the same shrunk pictures as its second.
+  - Captions keep their look (ASS sizes are relative to the picture's height).
+- **Measured:** 20 s of the user's 4K HEVC clip, `good+brighten+colour+tighten+stabilise+fade+normalise`.
+  - Before: 552 s. After: **98 s**.
+  - Same size (1920×1080), same length (16.4 s after cutting pauses), same average brightness (92.4 vs 92.3).
+  - SSIM between the two is 0.959: Stabilise now measures the shake on the smaller picture, so its smoothed path differs slightly.
+- **Not done:** the effects themselves on the card. That would need ffmpeg's Vulkan (libplacebo) or CUDA filters, which depend on how each tester's ffmpeg was built, and differ again on Mac and Windows.
+
+## Icon buttons, and smooth playback with effects (13 Dec, NOT yet seen live)
+
+- **Two icon buttons** over a video in the theatre, above the timeline's right end, with no words: **Colour** (three crossing red, green and blue lights) and **Sound** (an equaliser's bars). They're round glass, lit with a halo while their panel is open or their actions are on, and show a word and its key on hover.
+  - **Colour (or G):** turns Colour on and shows the dials, or shows or hides them.
+  - **Sound (or S):** opens the sound panel.
+  - Only one panel at a time. Esc closes the open one first. The hint under the timeline mentions G and S.
+- **Why playback stuttered with many effects:** every frame's colour work (Brighten, the dials, the turn: ~7.5 ms at 1600×900) ran on the main thread, on top of drawing the window. Now the player's decoding thread draws each picture in the current style as it decodes it (`Player::style`, `player::Ready`), a few frames ahead. The main thread only shows finished pictures. When paused, a change is still redrawn at once on the main thread (one frame). While playing, a dial's change shows within the frames already queued (≤ 6, ~0.2 s).
+  - The sound effects were never the cause: they're cheap and run in the audio callback, apart from Clean up, which runs inside the sound's own ffmpeg.
+- **Measured** (`playtest`, now with `MEDIPULATOR_HEAVY=1` for every colour effect plus a turn): 114 pictures in 4 s with everything on, against 113 with nothing. Full rate either way.
+
+**What to look at:** the two buttons (hover, click, G and S). Then turn on lots of colour plus Normalise and Level voices, and play: it should stay smooth.
+
+## Colour dials, a resizable frame, controls that fade (13 Dec, NOT yet seen live)
+
+From the user's screenshot: Reframe's frame couldn't be reached at the top or bottom (the timeline and the clock sat over it). They also asked for controls that fade in on a mouse move and out while just watching, and "very sexy" colour controls, perhaps timer dials.
+
+- **The frame's room:** while Reframe is on, the video springs into the clear space above the timeline (`video_area`; 64 px from the top, 40 px in at the sides), so every edge is in reach.
+- **Resizing:** each corner has a glowing bead. Drag it and the frame grows or shrinks, keeping its shape, the opposite corner staying put, and never leaving the picture (`resize_frame`). The size is `frame_size` (1 = as big as fits, down to 0.15), worked back through Turn when the picture is shown turned. Dragging inside the frame still moves it, and a click still plays.
+- **Controls that fade:** in the theatre the timeline, the clock, the sound panel and pill, the A/B pill, the dials, and the frame's edge, corners and label fade out 2.5 s after the pointer last moved, while playing. They stay while paused or while anything is held, and come back on any move. The frame's veils stay (they show what's kept).
+- **Colour** (new action, `colour`, glyph ◍): eight dials over the video's right side, wrapping into a second column when the window is short.
+  - **Each dial:** a glass disc with a timer's ticks on a 270° sweep (the gap at the bottom; a longer tick every fifth and at rest). A glowing arc in the dial's own hue runs from rest to the value, the ticks it passes light up, a bead sits at the value, and the number is in the middle.
+  - **Controls:** drag up or down to turn (the whole range in ~220 px; it settles on rest as it passes); scroll to nudge; double-click to rest. Above: **☀ Auto** (Brighten on or off) and **Reset**.
+  - **The dials:**
+
+    | Dial | Range | Filter |
+    |---|---|---|
+    | Exposure | ±2 EV | `exposure` |
+    | Brightness, Contrast (0.5–1.6), Midtones (gamma 2^±1), Saturation (0–2) | | one `eq` |
+    | Warmth, Tint | | `colorchannelmixer` gains (±12% red/blue, ±8% green) |
+    | Vignette | | `vignette`, lens angle up to 1.2, round the reframed picture |
+
+  - **In the graph:** after Brighten, only the filters that moved. The command line takes `colour`/`color`/`grade` (the dials are set in the studio).
+- **The preview** does the same in the same order, per pixel, split across threads; the vignette is centred on the reframed picture, as it will be made. 7.5 ms for a 1600×900 frame with everything on (Brighten, all dials, turned).
+  - **Against ffmpeg** (`lookcheck`, mean difference per channel; the figure in brackets is what you'd see with no preview at all):
+
+    | Setting | Difference | No preview |
+    |---|---|---|
+    | Exposure | 0.9 | 31.5 |
+    | Warmth/tint | 0.4 | 7.4 |
+    | Vignette | 0.4 | 33.6 |
+    | Midtones | 9.3 | 27.2 |
+    | Contrast with brightness | 7.4 | 7.4 |
+    | Everything | 11.1 | 15.1 |
+
+  - **Contrast** is the weak one. ffmpeg's brightness curve is modelled right (checked on the luma alone, within a level), but its colour round trip through YUV with clipping makes the colours drift by ~6 levels in strong contrast. Several models were tried; none closed it. The direction and size of every change are right.
+
+**What to look at:**
+1. Reframe on, in the theatre: the video sits above the timeline; drag each corner.
+2. Play, and leave the mouse: everything but the picture (and the veils) fades; move it, and it's back.
+3. Colour on: the dials. Turn them while it plays; try Auto and Reset; double-click one.
+4. Make one with Colour and Reframe, and compare it with the preview.
+
+## Live previews: Turn, Brighten, Speed (13 Dec, NOT yet seen live)
+
+The theatre now shows the picture actions as they'll be made, playing or paused:
+- **Turn and Brighten** are applied while each frame becomes an image (`Picture::render_styled`): the turn as a remapping of pixels, then Brighten's curve on the brightness with the colour around it scaled, as `eq` does. Each shown frame keeps its decoded pixels, so changing either redraws at once without decoding again. Turned sideways, the theatre (and the window, which takes the video's shape) uses the turned shape, and Reframe's frame is drawn turned: a drag moves it the way the pointer goes.
+- **Brighten's look** is worked out in the background as soon as Brighten is on (`want_look`; the same key-frame pass the job uses, cached), so it applies a moment later.
+- **Speed:** the player decodes the sound through `atempo` (pitch kept), its clock runs at the speed, and the pictures follow the clock. The Level voices curve steps by the speed too. Changing the speed restarts playback at the playhead.
+- **Checked** with the hidden `medipulator lookcheck VIDEO` (the preview against ffmpeg's own filters on the same frame):
+
+  | Check | Result |
+  |---|---|
+  | All four turns | difference 0.0 |
+  | Brighten, average level | 110.4 previewed vs 108.1 made (original 95.6) |
+  | Brighten, per pixel | off by 7.7 levels on average; with no preview it would be 13.6 (`eq` works in YUV before the chroma is upsampled; tried and measured, the simple curve is the closest) |
+  | `playtest` with `MEDIPULATOR_SPEED`, 3 s of playing | the clock reached 2.84 s at 1×, 5.59 s at 2×, 1.43 s at 0.5×; at 2× the decoder kept up (169 pictures) |
+
+**What to look at:** a video in the theatre, then turn on Turn (and step it), Brighten, and Speed 2×. Each should show at once, paused and playing. With Turn ↻ 90° and Reframe 9:16, the frame should be upright and drag naturally.
+
+**Still not previewed:** Stabilise (it needs the whole clip looked at first) and Fade.
+
 ## A/B with C (13 Dec, NOT yet seen live)
 
 The brief's last open item: Compare quality should compare the whole recipe, so Level voices can be heard as an A/B.
@@ -334,7 +421,7 @@ Six actions in the "with" column. Slot order: No pauses, Captions, Stabilise, Tu
 4. Make a shaky phone clip with Stabilise; a dark one with Brighten; anything with Fade.
 5. MP4 (as is) + Turn on a phone video: done in a moment, and it plays turned.
 
-**Not done:** Turn, Brighten and Speed aren't previewed live in the theatre (Compare quality shows them, from the sample). No smooth slow motion. Stabilise and Turn aren't offered when joining.
+**Not done:** (live previews of Turn, Brighten and Speed came next, below.) No smooth slow motion. Stabilise and Turn aren't offered when joining.
 
 ## Layout fixes and the meter (13 Dec, small hours, NOT yet seen live)
 

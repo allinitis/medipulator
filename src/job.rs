@@ -211,6 +211,11 @@ fn speed_of(recipe: &Recipe, actions: &std::collections::BTreeSet<Action>) -> f6
 /// Brighten's adjustments, per file and cut.
 static LOOKS: LazyLock<Mutex<HashMap<Key, recipe::Look>>> = LazyLock::new(Default::default);
 
+/// Brighten's adjustment for `m` within `trim`, if it's been worked out.
+pub fn known_look(m: &Media, trim: &Trim) -> Option<recipe::Look> {
+    LOOKS.lock().unwrap().get(&key(m, trim)).copied()
+}
+
 /// Brighten's adjustment for `m` within `trim`: from the light of its key
 /// frames (signalstats: each frame's average, and its darkest and brightest
 /// tenth), or two frames a second if it has too few.

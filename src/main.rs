@@ -178,7 +178,14 @@ fn main() {
             // As in the studio: the proxy decodes in the background meanwhile.
             let busy = player::Proxy::start(m.path.clone(), m.width, m.height, m.duration, m.rotated);
             let started = std::time::Instant::now();
-            let mut p = player::Player::start(&m, 0.0, w, h, Default::default(), None).expect("player");
+            // MEDIPULATOR_HEAVY=1: every picture drawn with all the colour work on.
+            let heavy = if std::env::var("MEDIPULATOR_HEAVY").is_ok_and(|v| v == "1") {
+                let g = recipe::Grade { exposure: 0.4, contrast: 1.2, midtones: 0.3, saturation: 1.2, warmth: 0.5, vignette: 0.5, ..Default::default() };
+                frames::Styling { look: Some(recipe::Look::from_light(0.3, 0.5)), grade: Some(g), turn: Some(recipe::Turn::Right), vignette_box: (0.5, 0.5, 0.57, 1.78) }
+            } else {
+                Default::default()
+            };
+            let mut p = player::Player::start(&m, 0.0, w, h, Default::default(), None, std::env::var("MEDIPULATOR_SPEED").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0), heavy).expect("player");
             let (mut shown, mut first) = (0, None);
             let mut loudest = [0.0f32; 2];
             while started.elapsed().as_secs_f64() < secs {
@@ -209,6 +216,83 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             println!("proxy: {} frames at {:.1} fps in {:.1}s", proxy.frames.lock().unwrap().len(), proxy.fps, t.elapsed().as_secs_f64());
+        }
+        // How close the theatre's preview of Turn and Brighten is to what
+        // ffmpeg makes: medipulator lookcheck VIDEO
+        Some("lookcheck") => {
+            let m = media::probe(std::path::Path::new(&args[1])).expect("probe");
+            let (w, h) = (480usize, 270usize);
+            let at = m.duration / 2.0;
+            let pic = frames::exact(&m.path, at, w, h).expect("a frame");
+            let look = job::look(&m, &verbs::Trim::default()).expect("the light");
+            let ffmpeg = |vf: &str| -> Vec<u8> {
+                let out = platform::tool("ffmpeg")
+                    .args(["-v", "error", "-ss", &format!("{at:.3}"), "-i"])
+                    .arg(&m.path)
+                    .args(["-frames:v", "1", "-vf", &format!("scale={w}:{h},{vf}"), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+                    .output()
+                    .expect("ffmpeg");
+                out.stdout
+            };
+            let differ = |ours: (usize, usize, Vec<u8>), theirs: Vec<u8>| -> f32 {
+                let rgb: Vec<u8> = ours.2.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
+                let n = rgb.len().min(theirs.len()).max(1);
+                rgb.iter().zip(&theirs).map(|(a, b)| (*a as f32 - *b as f32).abs()).sum::<f32>() / n as f32
+            };
+            use frames::Styling;
+            let none = Styling { vignette_box: (0.5, 0.5, (0.25f32 + 0.25 * (h * h) as f32 / (w * w) as f32).sqrt(), w as f32 / h as f32), ..Default::default() };
+            let plain = differ(pic.styled_bgra(&none), ffmpeg("null"));
+            println!("mean difference per channel (0-255), preview vs ffmpeg:");
+            println!("  untouched {plain:.1} (the baseline: decoding and scaling alone)");
+            let mean = |rgb: &[u8]| rgb.iter().map(|v| *v as f32).sum::<f32>() / rgb.len().max(1) as f32;
+            let rgb_of = |b: (usize, usize, Vec<u8>)| -> Vec<u8> { b.2.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect() };
+            let check = |name: &str, style: Styling, vf: String| {
+                let theirs = ffmpeg(&vf);
+                let ours = pic.styled_bgra(&style);
+                let level = (mean(&rgb_of(pic.styled_bgra(&none))), mean(&theirs), mean(&rgb_of(ours.clone())));
+                println!(
+                    "  {name:11} {:.1} (no preview: {:.1}) · average level: original {:.1}, made {:.1}, preview {:.1}",
+                    differ(ours, theirs.clone()),
+                    differ(pic.styled_bgra(&none), theirs),
+                    level.0,
+                    level.1,
+                    level.2
+                );
+            };
+            check("brightened", Styling { look: Some(look), ..none }, look.filter());
+            let mut grades: Vec<(&str, recipe::Grade)> = Vec::new();
+            let g = recipe::Grade::default();
+            grades.push(("exposure", recipe::Grade { exposure: 0.8, ..g }));
+            grades.push(("contrast", recipe::Grade { contrast: 1.3, brightness: 0.05, ..g }));
+            grades.push(("midtones", recipe::Grade { midtones: 0.6, saturation: 1.4, ..g }));
+            grades.push(("warm/tint", recipe::Grade { warmth: 0.8, tint: -0.5, ..g }));
+            grades.push(("vignette", recipe::Grade { vignette: 0.7, ..g }));
+            grades.push(("exp+con", recipe::Grade { exposure: 0.4, contrast: 1.2, ..g }));
+            grades.push(("con+vig", recipe::Grade { contrast: 1.2, vignette: 0.5, ..g }));
+            grades.push(("exp+vig", recipe::Grade { exposure: 0.4, vignette: 0.5, ..g }));
+            grades.push(("mid+warm", recipe::Grade { midtones: 0.3, warmth: 0.5, saturation: 1.2, ..g }));
+            grades.push(("all", recipe::Grade { exposure: 0.4, contrast: 1.2, midtones: 0.3, saturation: 1.2, warmth: 0.5, vignette: 0.5, ..g }));
+            for (name, g) in grades {
+                check(name, Styling { grade: Some(g), ..none }, g.filters().join(","));
+            }
+            // What it costs per frame at the theatre's size.
+            let big = frames::exact(&m.path, at, 1600, 900).expect("a frame");
+            let all = recipe::Grade { exposure: 0.4, contrast: 1.2, midtones: 0.3, saturation: 1.2, warmth: 0.5, vignette: 0.5, ..recipe::Grade::default() };
+            let full = Styling { look: Some(look), grade: Some(all), turn: Some(recipe::Turn::Right), ..none };
+            let t0 = std::time::Instant::now();
+            for _ in 0..10 {
+                std::hint::black_box(big.styled_bgra(&full));
+            }
+            println!("  a 1600×900 frame with everything on: {:.1} ms", t0.elapsed().as_secs_f64() * 100.0);
+            for t in recipe::Turn::ALL {
+                let vf = match t {
+                    recipe::Turn::Right => "transpose=clock",
+                    recipe::Turn::Left => "transpose=cclock",
+                    recipe::Turn::Half => "hflip,vflip",
+                    recipe::Turn::Mirror => "hflip",
+                };
+                println!("  {:11} {:.1}", t.label(), differ(pic.styled_bgra(&Styling { turn: Some(t), ..none }), ffmpeg(vf)));
+            }
         }
         // For trying looks: medipulator wave-png INPUT OUT.png W H PLAYHEAD_SECS T
         Some("wave-png") => {

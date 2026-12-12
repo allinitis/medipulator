@@ -307,11 +307,14 @@ pub struct Dsp {
     level: Option<LevelCurve>,
     /// Where in the file the next frame is (s), for Level voices' curve.
     at: f64,
+    /// How far `at` moves each frame played.
+    step: f64,
 }
 
 impl Dsp {
     /// `from`: where in the file playing starts (s).
-    pub fn new(channels: usize, rate: u32, from: f64) -> Self {
+    /// `speed`: how many seconds of the file each second played covers.
+    pub fn new(channels: usize, rate: u32, from: f64, speed: f64) -> Self {
         Dsp {
             channels,
             rate: rate as f32,
@@ -324,6 +327,7 @@ impl Dsp {
             limit: false,
             level: None,
             at: from,
+            step: speed / rate as f64,
         }
     }
 
@@ -373,7 +377,7 @@ impl Dsp {
             let g = |j: usize| c.gains.get(j.min(c.gains.len().saturating_sub(1))).copied().unwrap_or(0.0);
             10f32.powf((g(a) + (g(a + 1) - g(a)) * k) / 20.0)
         });
-        self.at += 1.0 / self.rate as f64;
+        self.at += self.step;
         // ~20 ms glide.
         self.gain += (self.gain_to * level - self.gain) * (1.0 - (-1.0 / (0.02 * self.rate)).exp());
         for (c, s) in frame.iter_mut().enumerate().take(self.channels) {
@@ -424,7 +428,7 @@ mod tests {
         let mut eq = Eq::default();
         eq.bands[2] = Band { shape: Shape::Peak, freq: 1000.0, gain: 6.0, q: 1.0 };
         live.set(Fx { eq: Some(eq), ..Default::default() });
-        let mut dsp = Dsp::new(1, 48_000, 0.0);
+        let mut dsp = Dsp::new(1, 48_000, 0.0, 1.0);
         dsp.refresh(&live);
         let mut peak: f32 = 0.0;
         for n in 0..48_000 {
@@ -477,7 +481,7 @@ pub fn check() -> anyhow::Result<()> {
     let theirs: Vec<f32> = out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
     let live = Live::default();
     live.set(Fx { eq: Some(eq), hum: Some(50), ..Default::default() });
-    let mut dsp = Dsp::new(1, rate, 0.0);
+    let mut dsp = Dsp::new(1, rate, 0.0, 1.0);
     dsp.refresh(&live);
     let ours: Vec<f32> = noise.iter().map(|&x| {
         let mut s = [x];

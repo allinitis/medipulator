@@ -188,9 +188,9 @@ struct Audio {
 
 pub struct Player {
     from: f64,
-    pictures: Receiver<(u64, Picture)>,
+    pictures: Receiver<(u64, Ready)>,
     /// The next picture, already read but not yet due.
-    next: Option<(u64, Picture)>,
+    next: Option<(u64, Ready)>,
     children: Vec<Arc<Mutex<Option<Child>>>>,
     stop: Arc<AtomicBool>,
     audio: Option<(Arc<Audio>, cpal::Stream, u32)>,
@@ -198,6 +198,19 @@ pub struct Player {
     /// The filter the sound is decoded through (Clean up), if any: changing
     /// it means starting again from where it is.
     pub decode_filter: Option<String>,
+    /// How fast it plays (Speed): the clock runs this many seconds of the
+    /// file a second.
+    pub speed: f64,
+    /// How the pictures are shown (the picture actions): the decoding
+    /// thread draws each one this way, so playing never waits on it.
+    pub style: Arc<Mutex<crate::frames::Styling>>,
+}
+
+/// A picture made ready off the main thread: as decoded, and drawn.
+pub struct Ready {
+    pub raw: Arc<Picture>,
+    pub image: Arc<gpui::RenderImage>,
+    pub style: crate::frames::Styling,
 }
 
 impl Player {
@@ -211,13 +224,17 @@ impl Player {
         h: usize,
         live: Arc<crate::sound::Live>,
         decode_filter: Option<String>,
+        speed: f64,
+        style: crate::frames::Styling,
     ) -> Result<Self> {
         let (input, has_audio) = (m.path.as_path(), m.has_audio);
         let stop = Arc::new(AtomicBool::new(false));
         let mut children = Vec::new();
         // A few pictures ahead, no more: the reader waits when it's full.
-        let (tx, pictures): (SyncSender<(u64, Picture)>, _) = sync_channel(6);
+        let (tx, pictures): (SyncSender<(u64, Ready)>, _) = sync_channel(6);
+        let style = Arc::new(Mutex::new(style));
         if m.kind == Kind::Video {
+            let style = style.clone();
             let card = crate::hw::nvenc() && !m.rotated;
             let decoder = Decoder { input: m.path.clone(), from: Some(from), fps: FPS, w, h, low: false };
             let child = Arc::new(Mutex::new(None));
@@ -226,7 +243,10 @@ impl Player {
             std::thread::spawn(move || {
                 let mut n = 0;
                 decoder.read(card, &child, &|| stop.load(Ordering::Relaxed), |rgb| {
-                    let ok = tx.send((n, Picture { w, h, rgb })).is_ok();
+                    let raw = Arc::new(Picture { w, h, rgb });
+                    let style = *style.lock().unwrap();
+                    let image = raw.render_styled(&style);
+                    let ok = tx.send((n, Ready { raw, image, style })).is_ok();
                     n += 1;
                     ok
                 });
@@ -234,7 +254,13 @@ impl Player {
         }
 
         let audio = if has_audio {
-            match start_audio(input, from, &stop, live, decode_filter.as_deref()) {
+            // Faster or slower, the voices keeping their pitch.
+            let mut filters: Vec<String> = decode_filter.iter().cloned().collect();
+            if speed != 1.0 {
+                filters.push(crate::recipe::atempo(speed));
+            }
+            let filter = (!filters.is_empty()).then(|| filters.join(","));
+            match start_audio(input, from, &stop, live, filter.as_deref(), speed) {
                 Ok((audio, stream, rate, child)) => {
                     children.push(Arc::new(Mutex::new(Some(child))));
                     Some((audio, stream, rate))
@@ -247,7 +273,7 @@ impl Player {
         } else {
             None
         };
-        Ok(Self { from, pictures, next: None, children, stop, audio, started: Instant::now(), decode_filter })
+        Ok(Self { from, pictures, next: None, children, stop, audio, started: Instant::now(), decode_filter, speed, style })
     }
 
     /// Where playback is, in seconds into the file. The sound is the clock;
@@ -281,15 +307,15 @@ impl Player {
                 // run it on, by at most one request's worth (~21 ms).
                 let since = audio.epoch.elapsed().as_micros() as u64 - audio.moved_us.load(Ordering::Relaxed);
                 let between = (since as f64 / 1e6).min(0.05);
-                self.from + played as f64 / *rate as f64 + between
+                self.from + (played as f64 / *rate as f64 + between) * self.speed
             }
-            None => self.from + self.started.elapsed().as_secs_f64(),
+            None => self.from + self.started.elapsed().as_secs_f64() * self.speed,
         }
     }
 
     /// The newest picture that's due, if there's a new one: (its time, it).
     /// Pictures that fell behind are skipped.
-    pub fn picture(&mut self) -> Option<(f64, Picture)> {
+    pub fn picture(&mut self) -> Option<(f64, Ready)> {
         let now = self.position();
         let mut due = None;
         loop {
@@ -332,6 +358,7 @@ fn start_audio(
     stop: &Arc<AtomicBool>,
     live: Arc<crate::sound::Live>,
     decode_filter: Option<&str>,
+    speed: f64,
 ) -> Result<AudioParts> {
     let device = cpal::default_host().default_output_device().ok_or_else(|| anyhow!("no audio output device"))?;
     let config = device.default_output_config().context("reading the output config")?;
@@ -384,9 +411,9 @@ fn start_audio(
     // constantly: sound at a quarter speed, full of clicks. ~40 ms is safe.
     let frames = std::env::var("MEDIPULATOR_AUDIO_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
     let make = |config: cpal::StreamConfig| match format {
-        SampleFormat::F32 => build::<f32>(&device, config, channels, audio.clone(), live.clone(), rate, from),
-        SampleFormat::I16 => build::<i16>(&device, config, channels, audio.clone(), live.clone(), rate, from),
-        SampleFormat::I32 => build::<i32>(&device, config, channels, audio.clone(), live.clone(), rate, from),
+        SampleFormat::F32 => build::<f32>(&device, config, channels, audio.clone(), live.clone(), rate, from, speed),
+        SampleFormat::I16 => build::<i16>(&device, config, channels, audio.clone(), live.clone(), rate, from, speed),
+        SampleFormat::I32 => build::<i32>(&device, config, channels, audio.clone(), live.clone(), rate, from, speed),
         other => Err(anyhow!("unsupported output sample format {other}")),
     };
     let default = config.clone();
@@ -405,11 +432,12 @@ fn build<T>(
     live: Arc<crate::sound::Live>,
     rate: u32,
     from: f64,
+    speed: f64,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample + FromSample<f32>,
 {
-    let mut dsp = crate::sound::Dsp::new(channels, rate, from);
+    let mut dsp = crate::sound::Dsp::new(channels, rate, from, speed);
     let mut one = vec![0.0f32; channels];
     Ok(device.build_output_stream(
         config,
