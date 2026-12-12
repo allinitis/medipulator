@@ -326,12 +326,30 @@ pub enum Action {
     BothEars,
     /// The user's own curve.
     Eq,
+    /// The shake smoothed out.
+    Stabilise,
+    /// Turned a quarter, a half, or mirrored.
+    Turn,
+    /// Cropped to another shape (9:16, 4:5, 1:1, 16:9).
+    Reframe,
+    /// Faster or slower.
+    Speed,
+    /// A gentle lift for dark footage.
+    Brighten,
+    /// In from black and out to black, the sound too.
+    Fade,
 }
 
 /// In the order of the column's slots.
-pub const ACTIONS: [Action; 8] = [
+pub const ACTIONS: [Action; 14] = [
     Action::Tighten,
     Action::Captions,
+    Action::Stabilise,
+    Action::Turn,
+    Action::Reframe,
+    Action::Speed,
+    Action::Brighten,
+    Action::Fade,
     Action::LevelVoices,
     Action::Normalise,
     Action::CleanUp,
@@ -351,6 +369,12 @@ impl Action {
             Action::RemoveHum => "dehum",
             Action::BothEars => "both-ears",
             Action::Eq => "eq",
+            Action::Stabilise => "stabilise",
+            Action::Turn => "turn",
+            Action::Reframe => "reframe",
+            Action::Speed => "speed",
+            Action::Brighten => "brighten",
+            Action::Fade => "fade",
         }
     }
 
@@ -364,6 +388,12 @@ impl Action {
             Action::RemoveHum => "Remove hum",
             Action::BothEars => "Both ears",
             Action::Eq => "EQ",
+            Action::Stabilise => "Stabilise",
+            Action::Turn => "Turn",
+            Action::Reframe => "Reframe",
+            Action::Speed => "Speed",
+            Action::Brighten => "Brighten",
+            Action::Fade => "Fade in and out",
         }
     }
 
@@ -378,6 +408,12 @@ impl Action {
             Action::RemoveHum => "hum removed",
             Action::BothEars => "in both ears",
             Action::Eq => "EQ'd",
+            Action::Stabilise => "steadied",
+            Action::Turn => "turned",
+            Action::Reframe => "reframed",
+            Action::Speed => "sped up",
+            Action::Brighten => "brightened",
+            Action::Fade => "faded in and out",
         }
     }
 
@@ -392,6 +428,12 @@ impl Action {
             Action::RemoveHum => "∿",
             Action::BothEars => "◐",
             Action::Eq => "EQ",
+            Action::Stabilise => "⌖",
+            Action::Turn => "↻",
+            Action::Reframe => "▣",
+            Action::Speed => "»",
+            Action::Brighten => "☀",
+            Action::Fade => "◌",
         }
     }
 
@@ -405,6 +447,12 @@ impl Action {
             Action::RemoveHum => "mains hum and rumble taken out",
             Action::BothEars => "the side that has the sound, copied to both",
             Action::Eq => "your own curve · shape it under the waveform (Space)",
+            Action::Stabilise => "the shake smoothed out · looks over the whole clip first · zooms in a touch",
+            Action::Turn => "click or scroll the chip for which way · copied untouched when it can be",
+            Action::Reframe => "click or scroll the chip for the shape · drag the frame over the video (Space)",
+            Action::Speed => "click or scroll the chip for how fast · voices keep their pitch · captions follow",
+            Action::Brighten => "a gentle lift for dark footage, worked out from the picture",
+            Action::Fade => "half a second in from black and out to black · the sound too",
         }
     }
 
@@ -419,6 +467,12 @@ impl Action {
             Action::RemoveHum => "no hum",
             Action::BothEars => "both ears",
             Action::Eq => "eq",
+            Action::Stabilise => "steady",
+            Action::Turn => "turned",
+            Action::Reframe => "reframed",
+            Action::Speed => "speed",
+            Action::Brighten => "brighter",
+            Action::Fade => "faded",
         }
     }
 
@@ -433,6 +487,8 @@ impl Action {
         match self {
             Action::Tighten => m.has_audio && m.kind != Kind::Image,
             Action::Captions => m.has_audio && m.kind == Kind::Video,
+            Action::Speed | Action::Fade => m.kind != Kind::Image && self.available(),
+            a if a.is_picture() => m.kind == Kind::Video && self.available(),
             _ => m.has_audio && m.kind != Kind::Image && self.available(),
         }
     }
@@ -447,6 +503,12 @@ impl Action {
             Action::RemoveHum => has("highpass") && has("bandreject"),
             Action::BothEars => has("pan"),
             Action::Eq => has("equalizer"),
+            Action::Stabilise => (has("vidstabdetect") && has("vidstabtransform")) || has("deshake"),
+            Action::Turn => has("transpose") && has("hflip"),
+            Action::Reframe => has("crop"),
+            Action::Speed => has("setpts") && has("atempo"),
+            Action::Brighten => has("eq") && has("signalstats"),
+            Action::Fade => has("fade") && has("afade"),
             _ => true,
         }
     }
@@ -454,6 +516,16 @@ impl Action {
     /// Changes only the sound.
     pub fn is_sound(self) -> bool {
         matches!(self, Action::LevelVoices | Action::Normalise | Action::CleanUp | Action::RemoveHum | Action::BothEars | Action::Eq)
+    }
+
+    /// Changes only the picture.
+    pub fn is_picture(self) -> bool {
+        matches!(self, Action::Stabilise | Action::Turn | Action::Reframe | Action::Brighten)
+    }
+
+    /// Has one inline choice, cycled in its droplet.
+    pub fn has_choice(self) -> bool {
+        matches!(self, Action::Turn | Action::Reframe | Action::Speed)
     }
 
     /// Why it can't be done with this output (it stays visible, dimmed,
@@ -464,6 +536,7 @@ impl Action {
             (_, Output::Webp) => Some("a still picture has no time to change"),
             (Action::Captions, Output::Sound(_)) => Some("just the sound has nowhere to show words"),
             (a, Output::Loop) if a.is_sound() => Some("a web loop has no sound"),
+            (a, Output::Sound(_)) if a.is_picture() => Some("just the sound has no picture"),
             _ => None,
         }
     }
@@ -474,6 +547,7 @@ impl Action {
             "cleanup" | "clean-up" => Some(Action::CleanUp),
             "hum" => Some(Action::RemoveHum),
             "level-voices" | "levelvoices" => Some(Action::LevelVoices),
+            "stabilize" | "steady" => Some(Action::Stabilise),
             _ => ACTIONS.into_iter().find(|a| a.id() == s),
         }
     }
@@ -487,6 +561,194 @@ pub struct SoundSettings {
     pub mains: Option<u32>,
     /// Both ears' good channel; None: found from the sound.
     pub ear: Option<usize>,
+}
+
+/// Which way Turn turns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Turn {
+    /// A quarter clockwise.
+    #[default]
+    Right,
+    Half,
+    /// A quarter anticlockwise.
+    Left,
+    /// Left and right swapped.
+    Mirror,
+}
+
+impl Turn {
+    pub const ALL: [Turn; 4] = [Turn::Right, Turn::Half, Turn::Left, Turn::Mirror];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Turn::Right => "↻ 90°",
+            Turn::Half => "180°",
+            Turn::Left => "↺ 90°",
+            Turn::Mirror => "mirror",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Turn::Right => "right",
+            Turn::Half => "180",
+            Turn::Left => "left",
+            Turn::Mirror => "mirror",
+        }
+    }
+
+    /// On its side afterwards (width and height swap).
+    pub fn sideways(self) -> bool {
+        matches!(self, Turn::Right | Turn::Left)
+    }
+
+    fn filter(self) -> &'static str {
+        match self {
+            Turn::Right => "transpose=clock",
+            Turn::Half => "hflip,vflip",
+            Turn::Left => "transpose=cclock",
+            Turn::Mirror => "hflip",
+        }
+    }
+
+    /// Anticlockwise degrees, as a display matrix has them.
+    fn degrees(self) -> f64 {
+        match self {
+            Turn::Right => -90.0,
+            Turn::Half => 180.0,
+            Turn::Left => 90.0,
+            Turn::Mirror => 0.0,
+        }
+    }
+}
+
+/// Reframe's shape, width : height.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Aspect {
+    Tall,
+    Portrait,
+    Square,
+    Wide,
+}
+
+impl Aspect {
+    pub const ALL: [Aspect; 4] = [Aspect::Tall, Aspect::Portrait, Aspect::Square, Aspect::Wide];
+
+    pub fn ratio(self) -> f64 {
+        match self {
+            Aspect::Tall => 9.0 / 16.0,
+            Aspect::Portrait => 4.0 / 5.0,
+            Aspect::Square => 1.0,
+            Aspect::Wide => 16.0 / 9.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Aspect::Tall => "9:16",
+            Aspect::Portrait => "4:5",
+            Aspect::Square => "1:1",
+            Aspect::Wide => "16:9",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Aspect::Tall => "9x16",
+            Aspect::Portrait => "4x5",
+            Aspect::Square => "1x1",
+            Aspect::Wide => "16x9",
+        }
+    }
+}
+
+/// Speed's choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Speed {
+    Half,
+    #[default]
+    OneHalf,
+    Double,
+}
+
+impl Speed {
+    pub const ALL: [Speed; 3] = [Speed::Half, Speed::OneHalf, Speed::Double];
+
+    pub fn factor(self) -> f64 {
+        match self {
+            Speed::Half => 0.5,
+            Speed::OneHalf => 1.5,
+            Speed::Double => 2.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Speed::Half => "0.5×",
+            Speed::OneHalf => "1.5×",
+            Speed::Double => "2×",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Speed::Half => "0.5",
+            Speed::OneHalf => "1.5",
+            Speed::Double => "2",
+        }
+    }
+}
+
+/// The picture actions' own settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PictureSettings {
+    pub turn: Turn,
+    /// None: chosen for the file and the output (`Recipe::aspect`).
+    pub aspect: Option<Aspect>,
+    /// Where Reframe's frame sits, 0..1 across the room it has (0.5: the
+    /// middle), in the picture as it's shown before turning.
+    pub frame_at: (f32, f32),
+    pub speed: Speed,
+}
+
+impl Default for PictureSettings {
+    fn default() -> Self {
+        PictureSettings { turn: Turn::default(), aspect: None, frame_at: (0.5, 0.5), speed: Speed::default() }
+    }
+}
+
+/// Brighten's adjustment, worked out from the picture (`job::look`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    pub gamma: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+}
+
+impl Look {
+    /// From the picture's light: its middle (the mean of the frames'
+    /// average brightness) and its spread (between the darkest and the
+    /// brightest tenth), 0..1. A gentle lift: gamma most of the way to a
+    /// middle of 0.45, never darker, at most 1.45; a little contrast when
+    /// the light is bunched up (≤ 1.15); a touch of colour back when it's
+    /// lifted a lot.
+    pub fn from_light(middle: f32, spread: f32) -> Look {
+        let m = middle.clamp(0.02, 0.98);
+        let full = m.ln() / 0.45f32.ln();
+        let gamma = (1.0 + 0.6 * (full - 1.0)).clamp(1.0, 1.45);
+        let contrast = (0.72 / spread.max(0.05)).clamp(1.0, 1.15);
+        let saturation = if gamma > 1.15 { 1.06 } else { 1.0 };
+        Look { gamma, contrast, saturation }
+    }
+
+    pub fn filter(self) -> String {
+        format!("eq=gamma={:.3}:contrast={:.3}:saturation={:.3}", self.gamma, self.contrast, self.saturation)
+    }
+
+    /// Changes next to nothing.
+    pub fn is_none(self) -> bool {
+        self.gamma < 1.02 && self.contrast < 1.02
+    }
 }
 
 // ------------------------------------------------------------------ extras
@@ -570,6 +832,7 @@ pub struct Recipe {
     pub extras: BTreeSet<Extra>,
     pub trim: Trim,
     pub sound: SoundSettings,
+    pub picture: PictureSettings,
 }
 
 /// A recipe without its cut: what a size guess depends on (with the file).
@@ -577,6 +840,9 @@ pub struct Recipe {
 pub struct Key {
     pub output: Option<Output>,
     pub actions: BTreeSet<Action>,
+    pub speed: Speed,
+    pub aspect: Option<Aspect>,
+    pub turn: Turn,
 }
 
 impl Recipe {
@@ -585,7 +851,8 @@ impl Recipe {
     }
 
     pub fn key(&self) -> Key {
-        Key { output: self.output, actions: self.actions.clone() }
+        let p = &self.picture;
+        Key { output: self.output, actions: self.actions.clone(), speed: p.speed, aspect: p.aspect, turn: p.turn }
     }
 
     pub fn with_trim(mut self, trim: Trim) -> Self {
@@ -597,6 +864,25 @@ impl Recipe {
     pub fn parse(s: &str) -> Option<Self> {
         let mut r = Recipe::default();
         for token in s.split('+').map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty()) {
+            // An action with its choice: turn-left, reframe-4x5, speed-2.
+            if let Some((name, choice)) = token.split_once('-') {
+                let p = &mut r.picture;
+                let found = match name {
+                    "turn" => Turn::ALL.into_iter().find(|t| t.id() == choice).map(|t| p.turn = t),
+                    "reframe" => Aspect::ALL.into_iter().find(|a| a.id() == choice).map(|a| p.aspect = Some(a)),
+                    "speed" => Speed::ALL.into_iter().find(|v| v.id() == choice).map(|v| p.speed = v),
+                    _ => None,
+                };
+                if found.is_some() {
+                    r.actions.insert(Action::parse(name).expect("an action"));
+                    continue;
+                }
+            }
+            if token == "mirror" {
+                r.picture.turn = Turn::Mirror;
+                r.actions.insert(Action::Turn);
+                continue;
+            }
             if let Some(a) = Action::parse(&token) {
                 r.actions.insert(a);
             } else if let Some(e) = Extra::parse(&token) {
@@ -614,9 +900,15 @@ impl Recipe {
 
     /// The command-line form.
     pub fn id(&self) -> String {
-        let mut parts: Vec<&str> = self.output.map(Output::id).into_iter().collect();
-        parts.extend(self.actions.iter().map(|a| a.id()));
-        parts.extend(self.extras.iter().map(|e| e.id()));
+        let mut parts: Vec<String> = self.output.map(|o| o.id().to_string()).into_iter().collect();
+        let p = &self.picture;
+        parts.extend(self.actions.iter().map(|a| match a {
+            Action::Turn if p.turn != Turn::default() => format!("turn-{}", p.turn.id()),
+            Action::Reframe if p.aspect.is_some() => format!("reframe-{}", p.aspect.unwrap().id()),
+            Action::Speed if p.speed != Speed::default() => format!("speed-{}", p.speed.id()),
+            a => a.id().to_string(),
+        }));
+        parts.extend(self.extras.iter().map(|e| e.id().to_string()));
         parts.join("+")
     }
 
@@ -626,6 +918,105 @@ impl Recipe {
         parts.extend(self.actions.iter().map(|a| a.label().to_string()));
         parts.extend(self.extras.iter().map(|e| e.label().to_string()));
         parts.join(" + ")
+    }
+
+    /// How an action reads in the sentence, with its choice.
+    pub fn phrase(&self, a: Action) -> String {
+        let p = &self.picture;
+        match a {
+            Action::Turn if p.turn == Turn::Mirror => "mirrored".into(),
+            Action::Turn => format!("turned {}", p.turn.label()),
+            Action::Reframe => match p.aspect {
+                Some(aspect) => format!("reframed {}", aspect.label()),
+                None => "reframed".into(),
+            },
+            Action::Speed if p.speed == Speed::Half => "at half speed".into(),
+            Action::Speed => format!("at {}", p.speed.label()),
+            a => a.phrase().into(),
+        }
+    }
+
+    /// Reframe's shape for this file: the chosen one, or for Instagram 4:5
+    /// (it suggests 4:5 or 9:16, never forces), a wide picture 9:16, a
+    /// tall one square.
+    pub fn aspect(&self, m: &Media) -> Aspect {
+        self.picture.aspect.unwrap_or(if self.output == Some(Output::Instagram) {
+            Aspect::Portrait
+        } else if m.width >= m.height {
+            Aspect::Tall
+        } else {
+            Aspect::Square
+        })
+    }
+
+    /// Reframe's frame in the picture as shown, before turning: (x, y, w,
+    /// h) in pixels, even, as big as fits.
+    pub fn frame(&self, m: &Media) -> (u32, u32, u32, u32) {
+        let (w, h) = (m.width.max(2) as f64, m.height.max(2) as f64);
+        let mut ratio = self.aspect(m).ratio();
+        // Cropped before it's turned: the shape on its side.
+        if self.actions.contains(&Action::Turn) && self.picture.turn.sideways() {
+            ratio = 1.0 / ratio;
+        }
+        let even = |v: f64| ((v / 2.0).floor() * 2.0).max(2.0) as u32;
+        let (fw, fh) = if w / h > ratio { (even(h * ratio), even(h)) } else { (even(w), even(w / ratio)) };
+        let (fx, fy) = self.picture.frame_at;
+        let x = even((w - fw as f64) * fx.clamp(0.0, 1.0) as f64 + 1.0) .min(m.width.saturating_sub(fw));
+        let y = even((h - fh as f64) * fy.clamp(0.0, 1.0) as f64 + 1.0).min(m.height.saturating_sub(fh));
+        (x, y, fw, fh)
+    }
+
+    /// The picture actions' filters (after the cut, before the speed):
+    /// stabilise, reframe, turn, brighten. `steady`: where Stabilise's
+    /// look at the shake goes (None: deshake, one pass); `look`: Brighten's
+    /// adjustment. Turn is left to the file's rotation tag instead when the
+    /// result would otherwise be copied (`prep` already holds the rest).
+    pub fn picture_into(
+        &self,
+        prep: &mut Prepared,
+        active: &BTreeSet<Action>,
+        m: &Media,
+        steady: Option<&Path>,
+        look: Option<Look>,
+    ) {
+        if m.kind != Kind::Video {
+            return;
+        }
+        let mut v = Vec::new();
+        if active.contains(&Action::Stabilise) {
+            let vidstab = crate::hw::has_filter("vidstabdetect") && crate::hw::has_filter("vidstabtransform");
+            match steady.filter(|_| vidstab) {
+                Some(path) => {
+                    let p = path.display();
+                    // Its own file as text: the binary one doesn't read back
+                    // in some builds (older ones only write text).
+                    let text = if crate::hw::filter_has("vidstabdetect", "fileformat") { ":fileformat=ascii" } else { "" };
+                    prep.detect = Some(format!("vidstabdetect=shakiness=6:accuracy=12{text}:result='{p}'"));
+                    v.push(format!("vidstabtransform=input='{p}':smoothing=20:optzoom=1:interpol=bicubic"));
+                    v.push("unsharp=5:5:0.6:3:3:0.0".into());
+                }
+                None => v.push("deshake".into()),
+            }
+        }
+        if active.contains(&Action::Reframe) {
+            let (x, y, w, h) = self.frame(m);
+            if (w, h) != (m.width, m.height) {
+                v.push(format!("crop={w}:{h}:{x}:{y}"));
+            }
+        }
+        let turn = active.contains(&Action::Turn).then_some(self.picture.turn);
+        let look = look.filter(|l| active.contains(&Action::Brighten) && !l.is_none());
+        // Only turned, and otherwise copied: the tag says which way up.
+        let tag_only = v.is_empty() && look.is_none() && prep.plain() && self.output_for(m) == Some(Output::Mp4) && copyable(m);
+        match turn {
+            Some(t) if tag_only => prep.turn_tag = Some((m.rotation + t.degrees(), t == Turn::Mirror)),
+            Some(t) => v.push(t.filter().into()),
+            None => {}
+        }
+        if let Some(l) = look {
+            v.push(l.filter());
+        }
+        prep.picture = v;
     }
 
     /// The output this file gets: the chosen one, or (actions with no
@@ -722,7 +1113,13 @@ impl Recipe {
         let stem = input.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "output".into());
         let cut = if self.trim.is_whole() { "" } else { " (cut)" };
         let mut words: Vec<String> = output.suffix().into_iter().collect();
-        words.extend(self.active(m).iter().map(|a| a.suffix().to_string()));
+        let p = &self.picture;
+        words.extend(self.active(m).iter().map(|a| match a {
+            Action::Reframe => self.aspect(m).id().to_string(),
+            Action::Speed => format!("{}x", p.speed.id()),
+            Action::Turn if p.turn == Turn::Mirror => "mirrored".to_string(),
+            a => a.suffix().to_string(),
+        }));
         let suffix = if words.is_empty() { String::new() } else { format!(" ({})", words.join(", ")) };
         Some(unique(dir, &format!("{stem}{cut}{suffix}"), ext, input))
     }
@@ -854,21 +1251,35 @@ pub struct Prepared {
     pub subs: Option<PathBuf>,
     /// The sound's own chain (after the cut), Normalise last.
     pub sound: Vec<String>,
+    /// The picture actions' filters (after the cut, before the speed).
+    pub picture: Vec<String>,
+    /// Stabilise's first look: a pass of its own before the others.
+    pub detect: Option<String>,
+    /// Turned by the rotation tag alone: (anticlockwise degrees, mirrored).
+    pub turn_tag: Option<(f64, bool)>,
+    /// Fade in and out: how long the result is (None: no fades; samples
+    /// have none).
+    pub fade: Option<f64>,
 }
 
 impl Prepared {
     /// Nothing changes but the format (and the cut).
     pub fn plain(&self) -> bool {
-        self.timeline.spans.is_none() && self.timeline.speed == 1.0 && self.subs.is_none()
+        self.timeline.spans.is_none()
+            && self.timeline.speed == 1.0
+            && self.subs.is_none()
+            && self.picture.is_empty()
+            && self.fade.is_none()
     }
 }
 
 /// One ffmpeg run: its filter graph (written to a file and given with
-/// `-/filter_complex`), and the arguments after the input.
-#[derive(Debug)]
+/// `-/filter_complex`), the arguments after the input, and any before it.
+#[derive(Debug, Default)]
 pub struct Pass {
     pub graph: Option<String>,
     pub args: Vec<String>,
+    pub input: Vec<String>,
 }
 
 /// The captions' look: clean white type with a soft dark edge, low in the
@@ -952,18 +1363,51 @@ fn atempo(speed: f64) -> String {
 /// sample that's only a slice).
 pub fn passes(output: Output, m: &Media, prep: &Prepared, secs: f64, passlog: &Path, route: Route) -> Vec<Pass> {
     let tl = &prep.timeline;
-    let plain = prep.plain();
     let sound = m.has_audio;
-    // Picture actions and the speed come first (phase 3); then the captions.
-    let mut picture: Vec<String> = Vec::new();
+    // The picture actions, the speed, the fades; then the captions.
+    let mut picture: Vec<String> = prep.picture.clone();
     if tl.speed != 1.0 {
         picture.push(format!("setpts=PTS/{:.4}", tl.speed));
+    }
+    let mut voice: Vec<String> = prep.sound.clone();
+    if let Some(len) = prep.fade {
+        let d = (len / 4.0).min(0.5);
+        let out = (len - d).max(0.0);
+        picture.push(format!("fade=t=in:st=0:d={d:.3},fade=t=out:st={out:.3}:d={d:.3}"));
+        voice.push(format!("afade=t=in:st=0:d={d:.3},afade=t=out:st={out:.3}:d={d:.3}"));
     }
     if let Some(subs) = &prep.subs {
         picture.push(subtitles(subs));
     }
-    let voice: Vec<String> = prep.sound.clone();
-    let one = |graph: Option<String>, args: Vec<String>| vec![Pass { graph, args }];
+    let one = |graph: Option<String>, args: Vec<String>| vec![Pass { graph, args, input: Vec::new() }];
+    // Stabilise looks at the (cut) picture first, in a pass of its own.
+    let detect = prep.detect.as_ref().filter(|_| output != Output::Webp && !matches!(output, Output::Sound(_))).map(|d| {
+        let (graph, mut args) = wire(tl, Some(vec![d.clone()]), None);
+        args.extend(s(&["-an", "-f", "null"]));
+        Pass { graph, args, input: Vec::new() }
+    });
+    let mut passes = passes_after(output, m, prep, secs, passlog, route, picture, voice, sound, one);
+    if let Some(d) = detect {
+        passes.insert(0, d);
+    }
+    passes
+}
+
+#[allow(clippy::too_many_arguments)]
+fn passes_after(
+    output: Output,
+    m: &Media,
+    prep: &Prepared,
+    secs: f64,
+    passlog: &Path,
+    route: Route,
+    mut picture: Vec<String>,
+    voice: Vec<String>,
+    sound: bool,
+    one: impl Fn(Option<String>, Vec<String>) -> Vec<Pass>,
+) -> Vec<Pass> {
+    let tl = &prep.timeline;
+    let plain = prep.plain();
     match output {
         Output::Webp => one(None, s(&["-c:v", "libwebp", "-quality", "82"])),
         Output::Join => Vec::new(),
@@ -998,7 +1442,16 @@ pub fn passes(output: Output, m: &Media, prep: &Prepared, secs: f64, passlog: &P
             }
             a.extend(if a_ok { s(&["-c:a", "copy"]) } else { s(&["-c:a", "aac", "-b:a", "192k"]) });
             a.extend(s(&["-movflags", "+faststart"]));
-            one(None, a)
+            // Turned by the tag alone: the picture isn't touched.
+            let mut input = Vec::new();
+            if let Some((degrees, mirror)) = prep.turn_tag {
+                let degrees = (degrees + 180.0).rem_euclid(360.0) - 180.0;
+                input.extend(["-display_rotation:v:0".into(), format!("{degrees:.0}")]);
+                if mirror {
+                    input.extend(s(&["-display_hflip:v:0"]));
+                }
+            }
+            vec![Pass { graph: None, args: a, input }]
         }
         Output::Mp4 => {
             let (graph, mut args) = wire(tl, Some(picture), sound.then_some(voice));
@@ -1046,7 +1499,7 @@ pub fn passes(output: Output, m: &Media, prep: &Prepared, secs: f64, passlog: &P
                     second.extend(["-c:a".into(), "aac".into(), "-b:a".into(), format!("{audio_kbps}k")]);
                 }
                 second.extend(s(&["-movflags", "+faststart"]));
-                vec![Pass { graph: g1, args: first }, Pass { graph: g2, args: second }]
+                vec![Pass { graph: g1, args: first, input: Vec::new() }, Pass { graph: g2, args: second, input: Vec::new() }]
             }
         },
     }
@@ -1148,11 +1601,12 @@ mod tests {
             audio_codec: Some("aac".into()),
             has_audio: true,
             rotated: false,
+            rotation: 0.0,
         };
         let prep = Prepared {
             timeline: Timeline { spans: Some(vec![(0.0, 2.0), (5.0, 8.0)]), speed: 1.0 },
             subs: Some("/tmp/c.srt".into()),
-            sound: Vec::new(),
+            ..Default::default()
         };
         let p = passes(Output::WhatsApp, &m, &prep, 5.0, Path::new("/tmp/log"), Route::Software);
         let g = p[0].graph.as_deref().unwrap();
@@ -1190,6 +1644,7 @@ mod tests {
             audio_codec: Some("aac".into()),
             has_audio: true,
             rotated: false,
+            rotation: 0.0,
         };
         let prep = Prepared { sound: chain, ..Default::default() };
         let p = passes(Output::Mp4, &m, &prep, 10.0, Path::new("/tmp/log"), Route::Software);
@@ -1197,6 +1652,50 @@ mod tests {
         assert!(args.contains("-c:v copy") && args.contains("-af afftdn") && args.contains("-c:a aac"), "{args}");
         // A web loop has no sound to change.
         assert!(Action::Normalise.conflict(Some(Output::Loop)).is_some());
+    }
+
+    #[test]
+    fn the_picture_is_steadied_cropped_turned_lit_then_sped_and_faded() {
+        let m = Media {
+            path: "/x/clip.mp4".into(),
+            kind: Kind::Video,
+            duration: 10.0,
+            size: 1,
+            width: 1920,
+            height: 1080,
+            video_codec: Some("h264".into()),
+            audio_codec: Some("aac".into()),
+            has_audio: true,
+            rotated: false,
+            rotation: 0.0,
+        };
+        let r = Recipe::parse("whatsapp+stabilise+reframe-9x16+turn-mirror+brighten+speed-2+fade").unwrap();
+        assert_eq!(Recipe::parse(&r.id()), Some(r.clone()), "the choices survive the command line: {}", r.id());
+        let active = r.active(&m);
+        let look = Look::from_light(0.2, 0.4);
+        assert!(look.gamma > 1.2 && look.gamma <= 1.45 && look.contrast <= 1.15, "{look:?}");
+        let mut prep = Prepared { timeline: Timeline { spans: None, speed: 2.0 }, fade: Some(5.0), ..Default::default() };
+        r.picture_into(&mut prep, &active, &m, Some(Path::new("/tmp/s.trf")), Some(look));
+        // A 9:16 frame from 1920×1080: 606×1080, in the middle.
+        assert_eq!(r.frame(&m), (658, 0, 606, 1080));
+        let p = passes(Output::WhatsApp, &m, &prep, 5.0, Path::new("/tmp/log"), Route::Software);
+        assert_eq!(p.len(), 2, "Stabilise looks first, in a pass of its own");
+        assert!(p[0].args.join(" ").contains("vidstabdetect"));
+        let vf = p[1].args.join(" ");
+        let at = |what: &str| vf.find(what).unwrap_or_else(|| panic!("{what} in {vf}"));
+        assert!(at("vidstabtransform") < at("crop=606:1080:658:0") && at("crop") < at("hflip") && at("hflip") < at("eq=gamma"));
+        assert!(at("eq=gamma") < at("setpts=PTS/2") && at("setpts") < at("fade=t=in") && at("fade=t=out:st=4.500") < at("scale"));
+        assert!(vf.contains("afade=t=out:st=4.500") && vf.contains("atempo=2"), "{vf}");
+        // Only turned, and otherwise a copy: the tag does it, the picture is copied.
+        let r = Recipe::parse("mp4+turn").unwrap();
+        let mut prep = Prepared::default();
+        r.picture_into(&mut prep, &r.active(&m), &m, None, None);
+        assert_eq!(prep.turn_tag, Some((-90.0, false)));
+        let p = passes(Output::Mp4, &m, &prep, 10.0, Path::new("/tmp/log"), Route::Software);
+        assert!(p[0].args.join(" ").contains("-c:v copy") && p[0].input.join(" ") == "-display_rotation:v:0 -90");
+        // Just the sound: no picture actions; speed and fades still.
+        assert!(Action::Stabilise.conflict(Some(Output::Sound(SoundFormat::Mp3))).is_some());
+        assert!(Action::Speed.conflict(Some(Output::Sound(SoundFormat::Mp3))).is_none());
     }
 
     #[test]
@@ -1212,6 +1711,7 @@ mod tests {
             audio_codec: None,
             has_audio: true,
             rotated: false,
+            rotation: 0.0,
         };
         let r = Recipe::parse("whatsapp+tighten+srt").unwrap();
         let out = r.output_path(&m, None).unwrap();

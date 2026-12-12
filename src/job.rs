@@ -177,8 +177,9 @@ fn prepare(
     words: Option<&Words>,
     captions: bool,
     window: Option<(f64, f64)>,
+    speed: f64,
 ) -> Result<(Prepared, Option<Vec<speech::Word>>)> {
-    let full = Timeline { spans: spans.map(|s| s.to_vec()), speed: 1.0 };
+    let full = Timeline { spans: spans.map(|s| s.to_vec()), speed };
     let (timeline, shift) = match window {
         Some((from, len)) => (full.window(from, len), from),
         None => (full, 0.0),
@@ -199,7 +200,74 @@ fn prepare(
         }
         _ => None,
     };
-    Ok((Prepared { timeline, subs, sound: Vec::new() }, words))
+    Ok((Prepared { timeline, subs, ..Default::default() }, words))
+}
+
+/// How fast the result plays.
+fn speed_of(recipe: &Recipe, actions: &std::collections::BTreeSet<Action>) -> f64 {
+    if actions.contains(&Action::Speed) { recipe.picture.speed.factor() } else { 1.0 }
+}
+
+/// Brighten's adjustments, per file and cut.
+static LOOKS: LazyLock<Mutex<HashMap<Key, recipe::Look>>> = LazyLock::new(Default::default);
+
+/// Brighten's adjustment for `m` within `trim`: from the light of its key
+/// frames (signalstats: each frame's average, and its darkest and brightest
+/// tenth), or two frames a second if it has too few.
+pub fn look(m: &Media, trim: &Trim) -> Result<recipe::Look> {
+    if let Some(l) = LOOKS.lock().unwrap().get(&key(m, trim)) {
+        return Ok(*l);
+    }
+    let measure = |keys: bool| -> Result<Vec<[f32; 3]>> {
+        let mut cmd = crate::platform::tool("ffmpeg");
+        cmd.args(["-hide_banner", "-nostdin", "-loglevel", "error"]);
+        if keys {
+            cmd.args(["-skip_frame", "nokey"]);
+        }
+        let vf = format!(
+            "{}scale=320:-2,format=yuv420p,signalstats,metadata=print:file=-",
+            if keys { "" } else { "fps=2," }
+        );
+        let out = cmd
+            .args(trim.input_args(m))
+            .arg("-i")
+            .arg(&m.path)
+            .args(["-an", "-vf", &vf, "-f", "null", crate::platform::NULL])
+            .stdin(Stdio::null())
+            .output()
+            .context("running ffmpeg")?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut frames = Vec::new();
+        let mut cur = [f32::NAN; 3];
+        for line in text.lines() {
+            let Some((k, v)) = line.trim().split_once('=') else { continue };
+            let Ok(v) = v.parse::<f32>() else { continue };
+            // Video range (16..235) to 0..1.
+            let v = ((v - 16.0) / 219.0).clamp(0.0, 1.0);
+            match k {
+                "lavfi.signalstats.YAVG" => cur[0] = v,
+                "lavfi.signalstats.YLOW" => cur[1] = v,
+                "lavfi.signalstats.YHIGH" => cur[2] = v,
+                _ => continue,
+            }
+            if cur.iter().all(|x| x.is_finite()) {
+                frames.push(cur);
+                cur = [f32::NAN; 3];
+            }
+        }
+        Ok(frames)
+    };
+    let mut frames = measure(true)?;
+    if frames.len() < 4 {
+        frames = measure(false)?;
+    }
+    if frames.is_empty() {
+        bail!("couldn't see the picture's light");
+    }
+    let mean = |i: usize| frames.iter().map(|f| f[i]).sum::<f32>() / frames.len() as f32;
+    let l = recipe::Look::from_light(mean(0), mean(2) - mean(1));
+    LOOKS.lock().unwrap().insert(key(m, trim), l);
+    Ok(l)
 }
 
 // ------------------------------------------------------------------- sound
@@ -348,7 +416,7 @@ fn make(input: &Path, recipe: &Recipe, name: Option<&str>, tx: &async_channel::S
     let side_sound = extras.contains(&Extra::Mp3);
     let main_end = if output.is_none() { listen } else if side_sound { 0.9 } else { 1.0 };
     let (spans, words) = analyse(&m, &trim, want_spans, want_words, |f| progress(listen * f))?;
-    let (mut prep, words) = prepare(spans.as_ref(), words.as_ref(), captions, None)?;
+    let (mut prep, words) = prepare(spans.as_ref(), words.as_ref(), captions, None, speed_of(recipe, &actions))?;
     let secs = prep.timeline.length(trim.length(&m));
     // Level voices: who speaks when (the speakers model, fetched the first
     // time), then a gain for each. A big lift lifts the room too, so it
@@ -393,6 +461,21 @@ fn make(input: &Path, recipe: &Recipe, name: Option<&str>, tx: &async_channel::S
     } else {
         listen
     };
+    // The picture: Brighten looks at the light first (quick: key frames
+    // only); Stabilise looks at the shake in a pass of its own when making.
+    let video_out = output.is_some_and(|o| o.is_video());
+    let look = if video_out && actions.contains(&Action::Brighten) {
+        let l = look(&m, &trim)?;
+        eprintln!("medipulator: {}: brightened by {}", m.name(), l.filter());
+        Some(l)
+    } else {
+        None
+    };
+    let steady = (video_out && actions.contains(&Action::Stabilise)).then(|| temp_path("steady", "trf"));
+    if actions.contains(&Action::Fade) {
+        prep.fade = Some(secs);
+    }
+    recipe.picture_into(&mut prep, &actions, &m, steady.as_deref(), look);
 
     let result = (|| -> Result<Option<PathBuf>> {
         let mut main = None;
@@ -416,7 +499,12 @@ fn make(input: &Path, recipe: &Recipe, name: Option<&str>, tx: &async_channel::S
                 Extra::Txt => std::fs::write(&path, speech::transcript(words.as_deref().unwrap_or(&[])))?,
                 Extra::Mp3 => {
                     let part = part_path(&path);
-                    let sound = Prepared { timeline: prep.timeline.clone(), subs: None, sound: prep.sound.clone() };
+                    let sound = Prepared {
+                        timeline: prep.timeline.clone(),
+                        sound: prep.sound.clone(),
+                        fade: prep.fade,
+                        ..Default::default()
+                    };
                     let out = Output::Sound(recipe::SoundFormat::Mp3);
                     let r = encode(&m, out, &trim, &sound, secs, &part, |f| progress(main_end + (1.0 - main_end) * f));
                     if let Err(e) = r {
@@ -434,6 +522,9 @@ fn make(input: &Path, recipe: &Recipe, name: Option<&str>, tx: &async_channel::S
         std::fs::remove_file(s).ok();
     }
     if let Some(s) = level_script {
+        std::fs::remove_file(s).ok();
+    }
+    if let Some(s) = steady {
         std::fs::remove_file(s).ok();
     }
     result?.ok_or_else(|| anyhow::anyhow!("nothing to make"))
@@ -491,7 +582,9 @@ fn run_pass(m: &Media, input: &[String], pass: &recipe::Pass, out: &Path, secs: 
         args.extend(["-/filter_complex".to_string(), p.to_string_lossy().into_owned()]);
     }
     args.extend(pass.args.iter().cloned());
-    let r = ffmpeg(&m.path, input, &args, out, secs, progress);
+    let mut input = input.to_vec();
+    input.extend(pass.input.iter().cloned());
+    let r = ffmpeg(&m.path, &input, &args, out, secs, progress);
     if let Some(p) = script {
         std::fs::remove_file(p).ok();
     }
@@ -784,7 +877,13 @@ pub fn weigh(m: &Media, recipe: &Recipe) -> Result<Weighed> {
     let captions = actions.contains(&Action::Captions) && speech::model_dir().is_some();
     let (spans, words) = analyse(m, &trim, want_spans, captions, |_| {})?;
     let source = trim.length(m);
-    let (whole, _) = prepare(spans.as_ref(), None, false, None)?;
+    let speed = speed_of(recipe, &actions);
+    let (mut whole, _) = prepare(spans.as_ref(), None, false, None, speed)?;
+    // Picture actions mean a sample (they change what it costs).
+    recipe.picture_into(&mut whole, &actions, m, None, None);
+    if actions.contains(&Action::Fade) {
+        whole.fade = Some(0.0);
+    }
     let full = whole.timeline.length(source);
     if !output.samples(whole.plain() && !captions, m) {
         let bytes = output.quick_estimate(m, full, whole.plain()).unwrap_or(0);
@@ -796,18 +895,26 @@ pub fn weigh(m: &Media, recipe: &Recipe) -> Result<Weighed> {
     let len = (SAMPLE_SECS / kept).min(source);
     let middle = whole.timeline.unmap(full / 2.0);
     let from = (middle - len / 2.0).clamp(0.0, (source - len).max(0.0));
-    let (mut prep, _) = prepare(spans.as_ref(), words.as_ref(), captions, Some((from, len)))?;
+    let (mut prep, _) = prepare(spans.as_ref(), words.as_ref(), captions, Some((from, len)), speed)?;
     // (Level voices costs a whole listen and hardly changes the size: the
     // sample leaves it out, but is normalised as it would be.)
     prep.sound = sound_chain(m, recipe, &actions, Vec::new());
     if actions.contains(&Action::Normalise) || actions.contains(&Action::LevelVoices) {
         prep.sound.extend(crate::sound::normalise_filters(crate::sound::target_lufs(Some(output)), None));
     }
+    // The picture as it would be, Stabilise's look included (it counts as
+    // part of the sample's cost); no fades in a slice from the middle.
+    let look = if actions.contains(&Action::Brighten) && output.is_video() { look(m, &trim).ok() } else { None };
+    let steady = (actions.contains(&Action::Stabilise) && output.is_video()).then(|| temp_path("steady", "trf"));
+    recipe.picture_into(&mut prep, &actions, m, steady.as_deref(), look);
     let secs = prep.timeline.length(len);
     let path = temp_path("sample", output.extension());
     let window = Trim { start: trim.start + from, end: Some(trim.start + from + len) };
     let r = encode(m, output, &window, &prep, full, &path, |_| {});
     if let Some(s) = &prep.subs {
+        std::fs::remove_file(s).ok();
+    }
+    if let Some(s) = steady {
         std::fs::remove_file(s).ok();
     }
     if let Err(e) = r {

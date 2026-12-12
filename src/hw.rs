@@ -8,7 +8,8 @@
 //! a failure.
 
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use crate::media::Media;
 
@@ -96,6 +97,21 @@ pub fn has_filter(name: &str) -> bool {
     });
     // Not knowing (no list at all): assume it's there; ffmpeg will say.
     list.is_empty() || list.iter().any(|f| f == name)
+}
+
+/// Whether the filter `filter` has the option `option` (asked once per
+/// filter).
+pub fn filter_has(filter: &str, option: &str) -> bool {
+    static HELP: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+    let mut help = HELP.lock().unwrap();
+    let text = help.entry(filter.to_string()).or_insert_with(|| {
+        let out = crate::platform::tool("ffmpeg")
+            .args(["-hide_banner", "-h", &format!("filter={filter}")])
+            .stdin(Stdio::null())
+            .output();
+        out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+    });
+    text.split_whitespace().any(|w| w == option)
 }
 
 /// An ffmpeg command; `low`: at low priority (background work that mustn't

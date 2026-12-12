@@ -253,6 +253,11 @@ pub struct Studio {
     live: Arc<sound::Live>,
     /// The EQ point being dragged, and the one under the pointer.
     eq_drag: Option<usize>,
+    /// Reframe's frame being dragged over the video: where the press was,
+    /// where the frame was, and how far 1 px moves it (0..1 per px).
+    frame_drag: Option<(gpui::Point<Pixels>, (f32, f32), (f32, f32))>,
+    /// The last press on the frame moved it (so letting go doesn't play).
+    frame_moved: bool,
     eq_hover: Option<usize>,
     /// Over a video in the theatre: the sound panel is open (S).
     sound_open: bool,
@@ -408,6 +413,8 @@ impl Studio {
             eq_hover: None,
             sound_open: false,
             level_busy: None,
+            frame_drag: None,
+            frame_moved: false,
             vu: [0.0; 2],
             vu_hold: [(0.0, Instant::now()); 2],
             over_at: None,
@@ -819,6 +826,38 @@ impl Studio {
         self.recipe.output = Some(Output::Sound(f));
         self.ensure_preview(self.recipe.key(), cx);
         cx.notify();
+    }
+
+    /// Steps an action's inline choice (Turn's way, Reframe's shape,
+    /// Speed's pace), and turns it on.
+    fn cycle_choice(&mut self, a: Action, forward: bool, cx: &mut Context<Self>) {
+        fn step<T: Copy + PartialEq>(all: &[T], now: T, forward: bool) -> T {
+            let i = all.iter().position(|x| *x == now).unwrap_or(0);
+            let n = all.len();
+            all[if forward { (i + 1) % n } else { (i + n - 1) % n }]
+        }
+        let on = self.recipe.actions.contains(&a);
+        let shape = self.media().find(|m| m.kind == Kind::Video).map(|m| self.recipe.aspect(m));
+        let p = &mut self.recipe.picture;
+        // The first click turns it on with the choice shown; later ones step.
+        if on {
+            match a {
+                Action::Turn => p.turn = step(&recipe::Turn::ALL, p.turn, forward),
+                Action::Speed => p.speed = step(&recipe::Speed::ALL, p.speed, forward),
+                Action::Reframe => {
+                    p.aspect = Some(step(&recipe::Aspect::ALL, shape.unwrap_or(recipe::Aspect::Tall), forward));
+                    p.frame_at = (0.5, 0.5);
+                }
+                _ => {}
+            }
+        }
+        if on {
+            self.naming = None;
+            self.ensure_preview(self.recipe.key(), cx);
+            cx.notify();
+        } else {
+            self.toggle_action(a, cx);
+        }
     }
 
     /// Turns an action on or off. One that can't be done with the chosen
@@ -1374,6 +1413,7 @@ impl Studio {
             || self.drops_moving.get()
             || self.player.is_some()
             || self.dragging.is_some()
+            || self.frame_drag.is_some()
             || self.eq_drag.is_some()
             || cx.has_active_drag()
             || !self.batch.read(cx).idle()
@@ -1987,6 +2027,7 @@ impl Render for Studio {
                 if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
                     this.update(cx, |s, cx| {
                         s.eq_drag = None;
+                        s.frame_drag = None;
                         if let Some(handle) = s.dragging.take() {
                             s.release_drag(handle);
                             s.on_trim_done(cx);
@@ -2290,6 +2331,19 @@ impl Studio {
 
     fn on_pointer_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         let held = ev.pressed_button == Some(MouseButton::Left);
+        if let Some((from, at, (kx, ky))) = self.frame_drag {
+            if held {
+                let d = ev.position - from;
+                let (dx, dy) = (f32::from(d.x), f32::from(d.y));
+                if dx.abs() + dy.abs() > 3.0 {
+                    self.frame_moved = true;
+                }
+                self.recipe.picture.frame_at = ((at.0 + dx * kx).clamp(0.0, 1.0), (at.1 + dy * ky).clamp(0.0, 1.0));
+                cx.notify();
+            } else {
+                self.frame_drag = None;
+            }
+        }
         if let Some(i) = self.eq_drag {
             if held {
                 self.drag_eq(i, f32::from(ev.position.x), f32::from(ev.position.y));
@@ -2904,7 +2958,32 @@ impl Studio {
                         .rounded_full()
                         .bg(if on { white(0.95) } else { white(0.35) }),
                 );
-            let d = self
+            // Its one inline choice, as a chip: click or scroll to step it.
+            let choice: Option<&'static str> = match a {
+                Action::Turn => Some(self.recipe.picture.turn.label()),
+                Action::Speed => Some(self.recipe.picture.speed.label()),
+                Action::Reframe => self.media().find(|m| m.kind == Kind::Video).map(|m| self.recipe.aspect(m).label()),
+                _ => None,
+            };
+            let chip = choice.map(|label| {
+                div()
+                    .id(SharedString::from(format!("choice-{}", a.id())))
+                    .px(px(6.0))
+                    .h(px(18.0))
+                    .rounded(px(9.0))
+                    .flex()
+                    .items_center()
+                    .text_size(px(10.5))
+                    .text_color(if on { white(0.95) } else { white(0.55) })
+                    .bg(if on { accent.opacity(0.28) } else { white(0.06) })
+                    .hover(|s| s.bg(white(0.16)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.cycle_choice(a, true, cx);
+                    }))
+                    .child(label)
+            });
+            let mut d = self
                 .droplet(a.id(), order, slot, t, on && !conflict, hovered, false, dim * shown, cx)
                 .on_hover(self.hover_listener(what, cx))
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_action(a, cx)))
@@ -2916,7 +2995,16 @@ impl Studio {
                         .child(div().w(px(18.0)).text_size(px(11.0)).text_color(white(0.45)).child(a.glyph()))
                         .child(div().truncate().text_size(px(13.5)).text_color(white(0.92)).child(a.label())),
                 )
-                .child(switch);
+                .child(div().flex().items_center().gap_2().children(chip).child(switch));
+            if a.has_choice() {
+                d = d.on_scroll_wheel(cx.listener(move |this, ev: &gpui::ScrollWheelEvent, _, cx| {
+                    let dy = f32::from(ev.delta.pixel_delta(px(20.0)).y);
+                    if dy.abs() > 0.5 && this.wheel_at.elapsed().as_millis() > 180 {
+                        this.wheel_at = Instant::now();
+                        this.cycle_choice(a, dy < 0.0, cx);
+                    }
+                }));
+            }
             out.push(d.into_any_element());
         }
         if more_act {
@@ -3435,6 +3523,9 @@ impl Studio {
                 None if a.listens() && fetch() => {
                     (format!("{} · the first time fetches {}", a.hint(), crate::speech::MODEL_SIZE), false)
                 }
+                None if a == Action::Reframe && self.recipe.output == Some(Output::Instagram) => {
+                    (format!("Instagram suggests 4:5 or 9:16 · {}", a.hint()), false)
+                }
                 None => (a.hint().into(), false),
             },
             Hover::Extra(e) => match e.conflict(self.recipe.output) {
@@ -3504,7 +3595,7 @@ impl Studio {
                     line = line.child(comma());
                 }
                 line = line.child(
-                    phrase(format!("ph-{}", a.id()), a.phrase().into(), white(0.92))
+                    phrase(format!("ph-{}", a.id()), self.recipe.phrase(a), white(0.92))
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_action(a, cx))),
                 );
             }
@@ -4009,6 +4100,9 @@ impl Studio {
                             cx.notify();
                         })),
                 );
+            if let Some(frame) = self.frame_overlay(m, (gx, gy, gw, gh), clip, tk, cx) {
+                layer = layer.child(frame);
+            }
         } else {
             // A recording: its name above the big waveform.
             let (_, wy, _, _) = audio_wave_rect(w, h);
@@ -4029,6 +4123,116 @@ impl Studio {
         let playing = self.player.is_some();
         let readout = format!("{}  {} / {}", if playing { "❚❚" } else { "▶" }, clock(self.playhead), clock(m.duration));
         Some(layer.child(halo_text(readout, w - 250.0, 22.0, 220.0, cx)).into_any_element())
+    }
+
+    /// Reframe's frame over the video in the theatre: what's kept, bright;
+    /// the rest veiled; drag it to move it. (In the picture as it plays,
+    /// before turning.)
+    fn frame_overlay(
+        &self,
+        m: &Media,
+        (gx, gy, gw, gh): (f32, f32, f32, f32),
+        clip: Bounds<Pixels>,
+        tk: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !self.recipe.active(m).contains(&Action::Reframe) || tk < 0.05 || m.width == 0 {
+            return None;
+        }
+        let (x, y, w, h) = self.recipe.frame(m);
+        let k = gw / m.width as f32;
+        let (bx, by, bw, bh) = (gx + x as f32 * k, gy + y as f32 * k, w as f32 * k, h as f32 * k);
+        let accent = hsla(self.hue, 0.75, 0.7, 1.0);
+        let dragging = self.frame_drag.is_some();
+        let veil = hsla(0.0, 0.0, 0.02, if dragging { 0.5 } else { 0.66 });
+        let sideways = self.recipe.active(m).contains(&Action::Turn) && self.recipe.picture.turn.sideways();
+        let label = format!("{}{}  ·  drag to move", self.recipe.aspect(m).label(), if sideways { " once turned" } else { "" });
+        let painted = canvas(|_, _, _| {}, move |_, _, window, _| {
+            window.with_content_mask(Some(gpui::ContentMask { bounds: clip }), |window| {
+                let quad = |window: &mut Window, x: f32, y: f32, w: f32, h: f32, c: Hsla| {
+                    if w > 0.0 && h > 0.0 {
+                        window.paint_quad(gpui::fill(Bounds::new(point(px(x), px(y)), size(px(w), px(h))), c));
+                    }
+                };
+                // The veils round the frame.
+                quad(window, gx, gy, gw, by - gy, veil);
+                quad(window, gx, by + bh, gw, gy + gh - by - bh, veil);
+                quad(window, gx, by, bx - gx, bh, veil);
+                quad(window, bx + bw, by, gx + gw - bx - bw, bh, veil);
+                // A soft glow, then the edge.
+                for (grow, alpha) in [(6.0, 0.08), (3.0, 0.16)] {
+                    window.paint_quad(
+                        gpui::outline(
+                            Bounds::new(point(px(bx - grow), px(by - grow)), size(px(bw + 2.0 * grow), px(bh + 2.0 * grow))),
+                            accent.opacity(alpha),
+                            gpui::BorderStyle::Solid,
+                        )
+                        .border_widths(px(3.0)),
+                    );
+                }
+                window.paint_quad(
+                    gpui::outline(Bounds::new(point(px(bx), px(by)), size(px(bw), px(bh))), accent.opacity(0.9), gpui::BorderStyle::Solid)
+                        .border_widths(px(1.5)),
+                );
+                // Thirds, faintly, while it moves.
+                if dragging {
+                    for i in 1..3 {
+                        let f = i as f32 / 3.0;
+                        quad(window, bx + bw * f, by, 1.0, bh, white(0.25));
+                        quad(window, bx, by + bh * f, bw, 1.0, white(0.25));
+                    }
+                }
+                // Corner marks.
+                let l = 18.0f32.min(bw / 4.0).min(bh / 4.0);
+                for (cx0, cy0, sx, sy) in [(bx, by, 1.0, 1.0), (bx + bw, by, -1.0, 1.0), (bx, by + bh, 1.0, -1.0), (bx + bw, by + bh, -1.0, -1.0)] {
+                    let (hx, vy) = (if sx > 0.0 { cx0 } else { cx0 - l }, if sy > 0.0 { cy0 } else { cy0 - l });
+                    quad(window, hx, if sy > 0.0 { cy0 } else { cy0 - 3.0 }, l, 3.0, white(0.95));
+                    quad(window, if sx > 0.0 { cx0 } else { cx0 - 3.0 }, vy, 3.0, l, white(0.95));
+                }
+            });
+        })
+        .absolute()
+        .size_full();
+        // Room to move, in the picture: 1 px of pointer → this much of it.
+        let room = |free: u32| if free > 0 { 1.0 / (free as f32 * k) } else { 0.0 };
+        let per = (room(m.width - w), room(m.height - h));
+        let handle = div()
+            .id("reframe")
+            .absolute()
+            .left(px(bx))
+            .top(px(by))
+            .w(px(bw))
+            .h(px(bh))
+            .cursor(if per.0 > 0.0 || per.1 > 0.0 { gpui::CursorStyle::ClosedHand } else { gpui::CursorStyle::PointingHand })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.frame_drag = Some((ev.position, this.recipe.picture.frame_at, per));
+                    this.frame_moved = false;
+                    cx.notify();
+                }),
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                // A press that didn't move it: play or pause, as anywhere on the video.
+                if !this.frame_moved {
+                    this.toggle_play(window);
+                }
+                cx.notify();
+            }));
+        let tag = div()
+            .absolute()
+            .left(px(bx + 10.0))
+            .top(px(by + 10.0))
+            .px(px(8.0))
+            .h(px(20.0))
+            .rounded(px(10.0))
+            .flex()
+            .items_center()
+            .bg(hsla(0.0, 0.0, 0.0, 0.55))
+            .text_size(px(11.0))
+            .text_color(white(0.9))
+            .child(label);
+        Some(div().absolute().size_full().opacity(tk).child(painted).child(handle).child(tag).into_any_element())
     }
 
     /// Before and after, split where the pointer is.

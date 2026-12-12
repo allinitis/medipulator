@@ -48,6 +48,9 @@ pub struct Media {
     pub has_audio: bool,
     /// Recorded sideways (or upside down), turned upright on decoding.
     pub rotated: bool,
+    /// The rotation tag: anticlockwise degrees the picture is turned when
+    /// shown (width and height above are as shown).
+    pub rotation: f64,
 }
 
 impl Media {
@@ -111,6 +114,7 @@ pub fn probe(path: &Path) -> Result<Media> {
         audio_codec: audio.and_then(|a| a["codec_name"].as_str()).map(str::to_owned),
         has_audio: audio.is_some(),
         rotated: rotation.abs() > 1.0,
+        rotation,
     })
 }
 

@@ -1,7 +1,7 @@
 # Medipulator: project status
 
 
-*Last updated: 13 December 2026, small hours (layout fixes; the meter)*
+*Last updated: 13 December 2026 (phase 3: picture actions)*
 
 A gentle front end to ffmpeg, in Rust + GPUI. The soap bubble is copied from Dictate (`src/bubble.rs`) and allowed to drift; it gained a glowing progress liquid (`Params::fill`) and a picture seen through it like a lens (`Params::inside`).
 
@@ -283,6 +283,48 @@ The user's brief: the old columns mixed outputs, content changes and side files,
 9. Window sizes: at the default size, the "also" row sits just above the filmstrip. On a smaller screen the columns may now reach the filmstrip: tell me if they collide.
 
 **Not done / to decide:** README still describes "For… / Into…" (wait until the screen is settled, then new screenshots). The "more" droplet opens downwards and could cover the filmstrip if a column ever has many items (phase 2/3 will add ~11 actions). The bubble's grow/shrink doesn't apply in the compare/card view.
+
+## Phase 3: picture actions (13 Dec, NOT yet seen live)
+
+Committed and pushed before this phase as c961256 (phases 1–2, the meter, the layout fixes); CI green on all three systems.
+
+Six actions in the "with" column. Slot order: No pauses, Captions, Stabilise, Turn, Reframe, Speed, Brighten, Fade, then the sound ones. A recording shows only Speed and Fade of these. With "Just the sound", the picture ones are dimmed ("just the sound has no picture").
+
+- **The graph:** cut → Stabilise → Reframe's crop → Turn → Brighten → Speed (`setpts` + chained `atempo`) → Fade → captions → the output's own scale. The crop comes *before* the turn, so the frame drawn over the video sits on the picture exactly as it plays. Turned sideways, its shape is the turned one ("9:16 once turned").
+- **Inline choices** (the brief's one per action): a chip inside the droplet. The first click turns the action on; later clicks step it, and the wheel steps both ways. Turn: ↻ 90° / 180° / ↺ 90° / mirror. Reframe: 9:16 / 4:5 / 1:1 / 16:9. Speed: 0.5× / 1.5× / 2×. They're in the recipe (`PictureSettings`) and on the command line: `turn-left`, `mirror`, `reframe-4x5`, `speed-2`.
+- **Stabilise:**
+  - With vidstab: `vidstabdetect` in a pass of its own over the cut picture, then `vidstabtransform` (smoothing 20, static zoom to hide edges) and a light unsharp. The detect pass is part of the sample, so it counts in size guesses.
+  - Without vidstab: `deshake`.
+  - **Found:** this ffmpeg's vid.stab can't read back its own *binary* motion file ("Cannot parse localmotion!"). So the motion is written as text (`fileformat=ascii`) wherever that option exists; older builds only write text.
+  - **Measured** on a still picture with a known handheld shake (1–3 Hz, ±40 px): mean change between frames 4.37 → 1.64, as made by the app; the same picture unshaken is 2.43 (encoder noise). Detecting took ~3.5 s for a 10 s 1080p clip.
+- **Turn:** `transpose` / `hflip,vflip` / `hflip`. When the result would otherwise be a copy (MP4, nothing else changing the picture), only the rotation tag changes (`-display_rotation`, `-display_hflip`, added to the file's own rotation). The picture bytes are identical to the original. Both were checked by decoding and comparing with the real filters: difference 0.0.
+- **Reframe:** the biggest frame of that shape (even sizes), at `frame_at` (0..1 across the room it has; the middle to start). Shape left on auto: 4:5 for Instagram, which suggests 4:5 or 9:16 (the hover says so, nothing is forced); 9:16 for a wide picture; square for a tall one. **In the theatre** the frame is drawn over the video: veils outside, a glowing edge, corner marks, and thirds while dragging. Drag it to move it; a press that doesn't move it still plays or pauses.
+- **Speed:** the timeline's speed: captions retimed, the Level voices script and Normalise's measurement follow it. Slowing down halves the frames (no interpolation). A 10 s clip at 2× comes out 5.0 s, and at 0.5× 20.0 s.
+- **Brighten** (`job::look`), worked out from the picture:
+  - It reads the key frames of the cut (`-skip_frame nokey`, 320 px, `signalstats`), or 2 a second if there are fewer than 4. From them it takes the mean of each frame's average brightness (the "middle") and the mean spread between its darkest and brightest tenth, in video range mapped to 0..1.
+  - **Gamma:** 60% of the way to a middle of 0.45, never below 1 (it never darkens), at most 1.45.
+  - **Contrast:** 0.72 ÷ spread, between 1 and 1.15.
+  - **Saturation:** 1.06 when the gamma is over 1.15.
+  - All of it goes into `eq`, and the job prints the numbers. A darkened test clip went from an average of 77 to 91 (the original was 126): modest, as asked.
+- **Fade:** 0.5 s in and out (a quarter of the length for very short results), on the picture (`fade`) and the sound (`afade`, after Normalise). The first frame comes out black (16 of 16–235) and the sound starts at −95 dB. Samples have no fades.
+- **Combined runs that worked:**
+
+  | Recipe | Time | Result |
+  |---|---|---|
+  | `whatsapp+tighten+stabilise+reframe+mirror+brighten+speed+fade+normalise` | 26 s | 606×1080, 6.2 s |
+  | `email+stabilise+reframe-1x1+fade+level` (three passes) | 54 s | 1080×1080 |
+  | `loop+reframe-4x5+speed-2+fade` | 1.5 s | 480×600 WebP |
+
+- New test: `the_picture_is_steadied_cropped_turned_lit_then_sped_and_faded` (graph order, the turn tag, choices on the command line). 16 tests pass.
+
+**What to look at:**
+1. A video, then "more" on "with": the six new droplets. Click Turn's / Reframe's / Speed's chip, and scroll over the droplet.
+2. Reframe on, then Space: the frame over the video. Drag it, and click it to play. Switch the shape (it re-centres). Try it with Turn ↻ 90° too.
+3. Instagram + Reframe: it offers 4:5 by itself, and the hover says what Instagram suggests.
+4. Make a shaky phone clip with Stabilise; a dark one with Brighten; anything with Fade.
+5. MP4 (as is) + Turn on a phone video: done in a moment, and it plays turned.
+
+**Not done:** Turn, Brighten and Speed aren't previewed live in the theatre (Compare quality shows them, from the sample). No smooth slow motion. Stabilise and Turn aren't offered when joining.
 
 ## Layout fixes and the meter (13 Dec, small hours, NOT yet seen live)
 
