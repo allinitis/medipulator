@@ -1,7 +1,7 @@
 # Medipulator: project status
 
 
-*Last updated: 13 December 2026 (updates from inside the app; 0.2.0 ready to tag)*
+*Last updated: 13 December 2026 (0.2.2: Repair clipping, De-ess, caught peaks; seek keeps playing)*
 
 A gentle front end to ffmpeg, in Rust + GPUI. The soap bubble is copied from Dictate (`src/bubble.rs`) and allowed to drift; it gained a glowing progress liquid (`Params::fill`) and a picture seen through it like a lens (`Params::inside`).
 
@@ -283,6 +283,31 @@ The user's brief: the old columns mixed outputs, content changes and side files,
 9. Window sizes: at the default size, the "also" row sits just above the filmstrip. On a smaller screen the columns may now reach the filmstrip: tell me if they collide.
 
 **Not done / to decide:** README still describes "For… / Into…" (wait until the screen is settled, then new screenshots). The "more" droplet opens downwards and could cover the filmstrip if a column ever has many items (phase 2/3 will add ~11 actions). The bubble's grow/shrink doesn't apply in the compare/card view.
+
+## 0.2.2: Repair clipping, De-ess, caught peaks; seek keeps playing (13 Dec)
+
+- **Fixes:**
+  - A recording's theatre no longer fades while it plays; only a video's controls do.
+  - A click or drag on the timeline (and ← →, Home, End) while playing carries on playing from there. Grabbing a trim end still pauses.
+- **Caught peaks.**
+  - The live limiter now matches the export: untouched up to −3 dB, rounded toward a −1.5 dB ceiling it never passes (the old one let peaks through to ~0 dB). With Normalise or Level voices on, the meter therefore stops flashing red.
+  - The source's clip marks turn dim green when they're caught (`peaks_caught`).
+  - The user's `Bubble Masks-30S.wav` (peaks at 0.0 dB, −16.3 LUFS, not really clipped) came out of Normalise at −16.0 LUFS with peaks at −1.5 dB.
+- **Repair clipping** (`Action::Declip`, `sound::DECLIP` = adeclip).
+  - It's first in the chain and brings Normalise along, in the studio (`implied`), in the job and in the size estimate, because rebuilt peaks pass full scale.
+  - It's offered only when `sound::clipped` finds flat tops: astats' flat factor > 0.5 with a peak > −0.5 dB, at the file's own rate. The waveform's 16 kHz analysis smooths flat tops away, so it can't tell.
+  - The check runs in the background, once per file, and only when the waveform has full-scale peaks.
+  - Measured on a test sound clipped 3 dB over: distortion went from 12 dB below the sound to 32 dB below, peaks rebuilt to within 1% (1.87 vs 1.89).
+  - **Limit:** clipping in MP3 or AAC isn't found, by this check or by adeclip itself (it detects 0 clipped samples there), so the action isn't offered for them. It's for WAV, FLAC and AIFF.
+  - Hidden command: `clipcheck FILE…`.
+- **De-ess** (`Action::DeEss`, `deesser=i=0.4`): last in the chain, after the EQ. On a test voice, the esses fell 12 dB and the ordinary highs were untouched (to 0.001 dB). It's previewed through the decode filter, like Clean up; the decode filter is now a chain (Repair, Clean up, De-ess).
+- Tests: 21 pass (the limiter never reaches the over; the chain order).
+
+**What to look at:**
+- Play a recording with peaks: the red marks and arcs, then Normalise on, so they turn green and stop flashing.
+- A clipped WAV, if you have one: Repair clipping should appear in the sound row.
+- A voice with De-ess.
+- Click around the timeline while playing.
 
 ## Updates from inside the app; 0.2.0 ready to tag (13 Dec)
 

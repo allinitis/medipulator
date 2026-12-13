@@ -339,6 +339,9 @@ pub struct Studio {
     overs_for: sound::Fx,
     /// Where the recording itself clips (from its analysis), per analysis.
     clips: Option<(usize, Arc<Vec<f64>>)>,
+    /// Whether a recording really clipped (flat tops), by path: None while
+    /// it's being found out.
+    clipped: HashMap<PathBuf, Option<bool>>,
 
     // --- animation ---
     started: Instant,
@@ -497,6 +500,7 @@ impl Studio {
             overs: Vec::new(),
             overs_for: Default::default(),
             clips: None,
+            clipped: HashMap::new(),
             started: Instant::now(),
             last: Instant::now(),
             flow: 0.0,
@@ -1689,6 +1693,7 @@ impl Studio {
             || match a {
                 Action::BothEars => self.found().is_some_and(|f| f.one_sided().is_some()),
                 Action::Eq => !self.recipe.sound.eq.is_flat(),
+                Action::Declip => self.single_timed().is_some_and(|m| self.clipped.get(&m.path) == Some(&Some(true))),
                 _ => true,
             }
     }
@@ -1703,8 +1708,9 @@ impl Studio {
     /// always; Clean up when it lifts a voice a lot.
     fn implied(&self) -> Vec<Action> {
         let level = self.media().any(|m| self.recipe.active(m).contains(&Action::LevelVoices));
+        let declip = self.media().any(|m| self.recipe.active(m).contains(&Action::Declip));
         let mut v = Vec::new();
-        if level && !self.recipe.actions.contains(&Action::Normalise) {
+        if (level || declip) && !self.recipe.actions.contains(&Action::Normalise) {
             v.push(Action::Normalise);
         }
         if level
@@ -1778,7 +1784,18 @@ impl Studio {
             let target = sound::target_lufs(self.recipe.output_for(m));
             fx.normalise = Some((target - (p.target - 0.691)).clamp(-20.0, 24.0));
         }
-        (fx, active.contains(&Action::CleanUp).then(sound::clean_filter))
+        // What can't run live: decoded through ffmpeg's own filters.
+        let mut decode = Vec::new();
+        if active.contains(&Action::Declip) {
+            decode.push(sound::DECLIP.to_string());
+        }
+        if active.contains(&Action::CleanUp) {
+            decode.push(sound::clean_filter());
+        }
+        if active.contains(&Action::DeEss) {
+            decode.push(sound::DEESS.to_string());
+        }
+        (fx, (!decode.is_empty()).then(|| decode.join(",")))
     }
 
     /// Keeps playback's sound in step with the recipe: live effects change
@@ -1854,6 +1871,36 @@ impl Studio {
         .detach();
     }
 
+    /// Once a recording's waveform shows peaks at full scale: whether it
+    /// really clipped (only then is Repair clipping offered).
+    fn want_clip_check(&mut self, cx: &mut Context<Self>) {
+        let Some(m) = self.single_timed().filter(|m| m.has_audio) else { return };
+        if self.clipped.contains_key(&m.path) || self.clips.as_ref().is_none_or(|(_, c)| c.is_empty()) {
+            return;
+        }
+        let path = m.path.clone();
+        self.clipped.insert(path.clone(), None);
+        cx.spawn(async move |this, cx| {
+            let p = path.clone();
+            let found = cx.background_executor().spawn(async move { sound::clipped(&p) }).await;
+            this.update(cx, |s, cx| {
+                s.clipped.insert(path, Some(found));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Peaks are caught: something on brings them under full scale.
+    fn peaks_caught(&self) -> bool {
+        self.single_timed().is_some_and(|m| {
+            let mut active = self.recipe.active(m);
+            active.extend(self.implied());
+            !self.ab_original && (active.contains(&Action::Normalise) || active.contains(&Action::LevelVoices))
+        })
+    }
+
     /// Something in the recipe changes the sound (so A/B means something).
     fn changes_sound(&self) -> bool {
         self.single_timed().is_some_and(|m| m.has_audio && self.recipe.active(m).iter().any(|a| a.is_sound()))
@@ -1921,6 +1968,7 @@ impl Studio {
         }
         self.live.set(fx);
         self.want_look(cx);
+        self.want_clip_check(cx);
         // The picture in the theatre follows Turn and Brighten.
         let style = self.style();
         // Playing: the player draws them so (a few frames on); paused: this
@@ -4266,13 +4314,15 @@ impl Studio {
         let clip_marks = (wave_h > 1.0).then(|| {
             let clips = self.clips.as_ref().map(|(_, c)| c.clone()).unwrap_or_default();
             let overs = self.overs.clone();
+            // Caught (something brings them under full scale): dim green.
+            let mark = if self.peaks_caught() { hsla(0.38, 0.6, 0.55, 0.45) } else { hsla(0.0, 0.8, 0.5, 0.75) };
             canvas(|_, _, _| {}, move |bounds, _, window, _| {
                 let (x0, y0) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
                 let mut last = f32::NEG_INFINITY;
                 for &t in clips.iter() {
                     let x = x0 + (t / duration) as f32 * width;
                     if x - last >= 2.0 {
-                        window.paint_quad(gpui::fill(Bounds::new(point(px(x), px(y0)), size(px(1.5), px(6.0))), hsla(0.0, 0.8, 0.5, 0.75)));
+                        window.paint_quad(gpui::fill(Bounds::new(point(px(x), px(y0)), size(px(1.5), px(6.0))), mark));
                         last = x;
                     }
                 }
@@ -5230,9 +5280,18 @@ impl Studio {
         let accent = hsla(self.hue, 0.7, 0.68, 1.0);
         let active = self.recipe.active(m);
         let actions: Vec<Action> =
-            [Action::LevelVoices, Action::Normalise, Action::CleanUp, Action::RemoveHum, Action::BothEars, Action::Eq]
+            [
+                Action::LevelVoices,
+                Action::Normalise,
+                Action::Declip,
+                Action::CleanUp,
+                Action::RemoveHum,
+                Action::DeEss,
+                Action::BothEars,
+                Action::Eq,
+            ]
                 .into_iter()
-                .filter(|a| (*a != Action::BothEars || self.offered(*a)) && a.available())
+                .filter(|a| (!matches!(a, Action::BothEars | Action::Declip) || self.offered(*a)) && a.available())
                 .collect();
         let implied = self.implied();
         let mut row = div().absolute().left_0().top(px(desk_y)).w(px(w)).flex().justify_center().gap_2();

@@ -181,6 +181,34 @@ pub fn clean_filter() -> String {
     }
 }
 
+/// Repair clipping: each flattened run of samples redrawn from the wave
+/// around it. Its peaks may then go past full scale: Normalise follows.
+pub const DECLIP: &str = "adeclip";
+
+/// De-ess: a gentle setting. On a test voice, its esses 12 dB down and the
+/// voice's ordinary highs untouched.
+pub const DEESS: &str = "deesser=i=0.4";
+
+/// Whether the recording really clipped: peaks at full scale that stay
+/// there, flat, for runs of samples (astats' flat factor, at the file's own
+/// rate). A loud master that only touches full scale isn't. Slow-ish: a
+/// pass over the sound; off the main thread.
+pub fn clipped(path: &std::path::Path) -> bool {
+    let out = crate::hw::ffmpeg(true)
+        .args(["-hide_banner", "-nostdin", "-i"])
+        .arg(path)
+        .args(["-map", "0:a:0", "-af", "astats=measure_overall=Flat_factor+Peak_level:measure_perchannel=none", "-f", "null", "-"])
+        .stdin(std::process::Stdio::null())
+        .output();
+    let Ok(out) = out else { return false };
+    let text = String::from_utf8_lossy(&out.stderr);
+    let read = |key: &str| {
+        text.lines().rev().find_map(|l| l.split_once(key).and_then(|(_, v)| v.trim().parse::<f64>().ok()))
+    };
+    let (flat, peak) = (read("Flat factor:").unwrap_or(0.0), read("Peak level dB:").unwrap_or(-99.0));
+    flat > 0.5 && peak > -0.5
+}
+
 /// Both ears: the good channel in both.
 pub fn ear_filter(ear: usize) -> String {
     format!("pan=stereo|c0=c{ear}|c1=c{ear}")
@@ -394,21 +422,33 @@ impl Dsp {
     }
 }
 
-/// Lets peaks through untouched up to about −1.5 dBFS, then rounds them
-/// off smoothly toward full scale.
+/// Lets peaks through untouched up to −3 dBFS, then rounds them off
+/// smoothly toward −1.5 dBFS and never past it: where the made file's peaks
+/// stop too (loudnorm's TRUE_PEAK), so the meter shows them caught.
 fn soft_limit(x: f32) -> f32 {
-    const KNEE: f32 = 0.84;
+    const KNEE: f32 = 0.708;
+    const CEILING: f32 = 0.835;
     let a = x.abs();
     if a <= KNEE {
         x
     } else {
-        x.signum() * (KNEE + (1.0 - KNEE) * ((a - KNEE) / (1.0 - KNEE)).tanh())
+        x.signum() * (KNEE + (CEILING - KNEE) * ((a - KNEE) / (CEILING - KNEE)).tanh())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caught_peaks_stay_under_the_red_line() {
+        // However loud, never at the meter's over (−1.5 dB, 0.841);
+        // quiet sound untouched.
+        for x in [0.9f32, 1.0, 1.5, 4.0, 100.0] {
+            assert!(soft_limit(x) < 0.841 && soft_limit(-x) > -0.841, "{x} → {}", soft_limit(x));
+        }
+        assert_eq!(soft_limit(0.5), 0.5);
+    }
 
     #[test]
     fn a_peak_lifts_its_own_frequency_by_its_gain() {

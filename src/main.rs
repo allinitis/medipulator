@@ -53,8 +53,8 @@ medipulator install               add it to the app grid and Nautilus's menu
 RECIPE is parts joined with +, such as whatsapp+tighten+captions+srt:
   one output:  good, whatsapp, email, discord, instagram, youtube, archive,
                mp4, mp3, wav, flac, loop, webp   (shrink = good)
-  actions:     tighten (no pauses), captions, level (voices), normalise, clean, dehum,
-               both-ears, eq (the curve is set in the studio), stabilise, turn
+  actions:     tighten (no pauses), captions, level (voices), normalise, clean, dehum, declip,
+               deess, both-ears, eq (the curve is set in the studio), stabilise, turn
                (turn-left, turn-180, mirror), reframe (reframe-9x16, -4x5, -1x1,
                -16x9), speed (speed-0.5, speed-2; 1.5 alone), brighten, fade
   side files:  srt, txt (or transcript), side-mp3
@@ -93,6 +93,12 @@ private key written to {}", out.display()),
                     Ok(sig) => println!("{}", sig.display()),
                     Err(e) => fail(e),
                 }
+            }
+        }
+        // Whether Repair clipping would be offered for each file.
+        Some("clipcheck") => {
+            for f in &args[1..] {
+                println!("{f}: {}", if sound::clipped(std::path::Path::new(f)) { "clipped" } else { "not clipped" });
             }
         }
         Some("verify") => {

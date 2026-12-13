@@ -340,10 +340,14 @@ pub enum Action {
     Colour,
     /// In from black and out to black, the sound too.
     Fade,
+    /// Flattened peaks rebuilt where the recording distorted.
+    Declip,
+    /// Sharp "s" sounds softened.
+    DeEss,
 }
 
 /// In the order of the column's slots.
-pub const ACTIONS: [Action; 15] = [
+pub const ACTIONS: [Action; 17] = [
     Action::Tighten,
     Action::Captions,
     Action::Stabilise,
@@ -359,6 +363,8 @@ pub const ACTIONS: [Action; 15] = [
     Action::RemoveHum,
     Action::BothEars,
     Action::Eq,
+    Action::Declip,
+    Action::DeEss,
 ];
 
 impl Action {
@@ -372,6 +378,8 @@ impl Action {
             Action::RemoveHum => "dehum",
             Action::BothEars => "both-ears",
             Action::Eq => "eq",
+            Action::Declip => "declip",
+            Action::DeEss => "deess",
             Action::Stabilise => "stabilise",
             Action::Turn => "turn",
             Action::Reframe => "reframe",
@@ -392,6 +400,8 @@ impl Action {
             Action::RemoveHum => "Remove hum",
             Action::BothEars => "Both ears",
             Action::Eq => "EQ",
+            Action::Declip => "Repair clipping",
+            Action::DeEss => "De-ess",
             Action::Stabilise => "Stabilise",
             Action::Turn => "Turn",
             Action::Reframe => "Reframe",
@@ -413,6 +423,8 @@ impl Action {
             Action::RemoveHum => "hum removed",
             Action::BothEars => "in both ears",
             Action::Eq => "EQ'd",
+            Action::Declip => "clipping repaired",
+            Action::DeEss => "de-essed",
             Action::Stabilise => "steadied",
             Action::Turn => "turned",
             Action::Reframe => "reframed",
@@ -434,6 +446,8 @@ impl Action {
             Action::RemoveHum => "∿",
             Action::BothEars => "◐",
             Action::Eq => "EQ",
+            Action::Declip => "◠",
+            Action::DeEss => "ş",
             Action::Stabilise => "⌖",
             Action::Turn => "↻",
             Action::Reframe => "▣",
@@ -454,6 +468,8 @@ impl Action {
             Action::RemoveHum => "mains hum and rumble taken out",
             Action::BothEars => "the side that has the sound, copied to both",
             Action::Eq => "your own curve · shape it under the waveform (Space)",
+            Action::Declip => "where it distorted, the flattened peaks rebuilt · normalised too, to make room",
+            Action::DeEss => "sharp s sounds softened, the rest of the voice untouched",
             Action::Stabilise => "the shake smoothed out · looks over the whole clip first · zooms in a touch",
             Action::Turn => "click or scroll the chip for which way · copied untouched when it can be",
             Action::Reframe => "click or scroll the chip for the shape · drag the frame over the video (Space)",
@@ -475,6 +491,8 @@ impl Action {
             Action::RemoveHum => "no hum",
             Action::BothEars => "both ears",
             Action::Eq => "eq",
+            Action::Declip => "repaired",
+            Action::DeEss => "de-essed",
             Action::Stabilise => "steady",
             Action::Turn => "turned",
             Action::Reframe => "reframed",
@@ -512,6 +530,8 @@ impl Action {
             Action::RemoveHum => has("highpass") && has("bandreject"),
             Action::BothEars => has("pan"),
             Action::Eq => has("equalizer"),
+            Action::Declip => has("adeclip") && has("loudnorm"),
+            Action::DeEss => has("deesser"),
             Action::Stabilise => (has("vidstabdetect") && has("vidstabtransform")) || has("deshake"),
             Action::Turn => has("transpose") && has("hflip"),
             Action::Reframe => has("crop"),
@@ -525,7 +545,17 @@ impl Action {
 
     /// Changes only the sound.
     pub fn is_sound(self) -> bool {
-        matches!(self, Action::LevelVoices | Action::Normalise | Action::CleanUp | Action::RemoveHum | Action::BothEars | Action::Eq)
+        matches!(
+            self,
+            Action::LevelVoices
+                | Action::Normalise
+                | Action::CleanUp
+                | Action::RemoveHum
+                | Action::BothEars
+                | Action::Eq
+                | Action::Declip
+                | Action::DeEss
+        )
     }
 
     /// Changes only the picture.
@@ -556,6 +586,8 @@ impl Action {
             "normalize" => Some(Action::Normalise),
             "cleanup" | "clean-up" => Some(Action::CleanUp),
             "hum" => Some(Action::RemoveHum),
+            "repair-clipping" | "unclip" => Some(Action::Declip),
+            "de-ess" | "deesser" => Some(Action::DeEss),
             "level-voices" | "levelvoices" => Some(Action::LevelVoices),
             "stabilize" | "steady" => Some(Action::Stabilise),
             "color" | "grade" => Some(Action::Colour),
@@ -1234,12 +1266,17 @@ impl Recipe {
         v
     }
 
-    /// The sound's chain, before Normalise: Clean up, Both ears, Level
-    /// voices (its filters, already worked out), Remove hum, EQ (`ear`,
+    /// The sound's chain, before Normalise: Repair clipping, Clean up, Both
+    /// ears, Level voices (its filters, already worked out), Remove hum,
+    /// EQ, De-ess (`ear`,
     /// `mains`: what was found, unless the recipe says).
     pub fn sound_chain(&self, active: &BTreeSet<Action>, ear: usize, mains: u32, level: Vec<String>) -> Vec<String> {
         use crate::sound;
         let mut v = Vec::new();
+        // First, on the sound as it was: the shape of the clipped peaks.
+        if active.contains(&Action::Declip) {
+            v.push(sound::DECLIP.into());
+        }
         if active.contains(&Action::CleanUp) {
             v.push(sound::clean_filter());
         }
@@ -1254,6 +1291,10 @@ impl Recipe {
         }
         if active.contains(&Action::Eq) {
             v.extend(self.sound.eq.filters());
+        }
+        // After the EQ, so a lift in the highs doesn't bring the esses back.
+        if active.contains(&Action::DeEss) {
+            v.push(sound::DEESS.into());
         }
         v
     }
@@ -1885,6 +1926,17 @@ mod tests {
         // Just the sound: no picture actions; speed and fades still.
         assert!(Action::Stabilise.conflict(Some(Output::Sound(SoundFormat::Mp3))).is_some());
         assert!(Action::Speed.conflict(Some(Output::Sound(SoundFormat::Mp3))).is_none());
+    }
+
+    #[test]
+    fn clipping_is_repaired_first_and_esses_softened_last() {
+        let r = Recipe::parse("declip+clean+eq+deess").unwrap();
+        let active: BTreeSet<Action> = r.actions.iter().copied().collect();
+        let mut r = r;
+        r.sound.eq.bands[3].gain = 4.0;
+        let v = r.sound_chain(&active, 0, 50, Vec::new());
+        assert_eq!(v.first().map(String::as_str), Some(crate::sound::DECLIP), "{v:?}");
+        assert_eq!(v.last().map(String::as_str), Some(crate::sound::DEESS), "{v:?}");
     }
 
     #[test]

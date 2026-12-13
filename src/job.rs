@@ -427,6 +427,10 @@ fn make(input: &Path, recipe: &Recipe, name: Option<&str>, tx: &async_channel::S
     // time), then a gain for each. A big lift lifts the room too, so it
     // brings Clean up along; and it's always normalised.
     let mut level_script = None;
+    // Repaired peaks can go past full scale: Normalise brings them back.
+    if actions.contains(&Action::Declip) {
+        actions.insert(Action::Normalise);
+    }
     let mut level = Vec::new();
     let listen = if actions.contains(&Action::LevelVoices) {
         let share = if crate::level::model().is_some() { 0.2 } else { 0.45 };
@@ -904,7 +908,7 @@ pub fn weigh(m: &Media, recipe: &Recipe) -> Result<Weighed> {
     // (Level voices costs a whole listen and hardly changes the size: the
     // sample leaves it out, but is normalised as it would be.)
     prep.sound = sound_chain(m, recipe, &actions, Vec::new());
-    if actions.contains(&Action::Normalise) || actions.contains(&Action::LevelVoices) {
+    if actions.contains(&Action::Normalise) || actions.contains(&Action::LevelVoices) || actions.contains(&Action::Declip) {
         prep.sound.extend(crate::sound::normalise_filters(crate::sound::target_lufs(Some(output)), None));
     }
     // The picture as it would be, Stabilise's look included (it counts as
