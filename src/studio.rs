@@ -302,6 +302,11 @@ pub struct Studio {
     /// The theatre's controls: shown on a move, faded out while watching.
     chrome: Spring,
     chrome_at: Instant,
+    /// It was playing when the playhead was taken: carry on from the new
+    /// place once it's let go.
+    was_playing: bool,
+    /// Start playing again at the next frame (`update_video` has the window).
+    resume: bool,
     /// A Colour dial being turned: which, where the press was, its value then.
     dial_drag: Option<(usize, f32, f32)>,
     dial_hover: Option<usize>,
@@ -476,6 +481,8 @@ impl Studio {
             room: Spring::new(0.0),
             chrome: Spring::new(1.0),
             chrome_at: Instant::now(),
+            was_playing: false,
+            resume: false,
             dial_drag: None,
             dial_hover: None,
             colour_open: true,
@@ -1509,7 +1516,9 @@ impl Studio {
         // The controls: there while paused, or for a while after the pointer
         // moves, or while anything's held.
         let held = self.frame_drag.is_some() || self.dial_drag.is_some() || self.dragging.is_some() || self.eq_drag.is_some();
-        let watching = self.player.is_some() && !held && self.chrome_at.elapsed().as_secs_f32() > 2.5;
+        // Over a video only: a recording's waveform is what's being watched.
+        let video = self.single_timed().is_some_and(|m| m.kind == Kind::Video);
+        let watching = video && self.player.is_some() && !held && self.chrome_at.elapsed().as_secs_f32() > 2.5;
         self.chrome.set_target(if watching { 0.0 } else { 1.0 });
         self.chrome.step(dt, if watching { FOLD } else { SNAPPY });
         self.step_drawn(dt);
@@ -1617,6 +1626,7 @@ impl Studio {
             || self.drawn.iter().any(|s| !s.settled())
             || self.drops_moving.get()
             || self.player.is_some()
+            || self.resume
             || self.dragging.is_some()
             || self.frame_drag.is_some()
             || self.dial_drag.is_some()
@@ -2053,8 +2063,9 @@ impl Studio {
         }
     }
 
-    /// Moves the playhead (pausing).
+    /// Moves the playhead; playing carries on from there.
     fn seek(&mut self, t: f64) {
+        self.resume = self.player.is_some() || self.resume;
         self.pause();
         let duration = self.single_timed().map_or(0.0, |m| m.duration);
         self.playhead = t.clamp(0.0, (duration - 0.04).max(0.0));
@@ -2074,6 +2085,9 @@ impl Studio {
     fn update_video(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.theatre_k.value <= 0.0 {
             return;
+        }
+        if std::mem::take(&mut self.resume) && self.player.is_none() && self.dragging.is_none() {
+            self.play(window);
         }
         let Some(m) = self.single_timed().cloned() else { return };
         let audio_only = m.kind != Kind::Video;
@@ -2380,6 +2394,7 @@ impl Render for Studio {
                         s.frame_drag = None;
                         s.dial_drag = None;
                         if let Some(handle) = s.dragging.take() {
+                            s.resume = std::mem::take(&mut s.was_playing);
                             s.release_drag(handle);
                             s.on_trim_done(cx);
                         }
@@ -4317,6 +4332,7 @@ impl Studio {
                     } else {
                         Handle::Playhead
                     });
+                    this.was_playing = this.player.is_some() && this.dragging == Some(Handle::Playhead);
                     this.pause();
                     this.enter_theatre();
                     this.drag_trim(f32::from(ev.position.x), cx);
