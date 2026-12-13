@@ -5,20 +5,26 @@
 <h1 align="center">Medipulator</h1>
 
 <p align="center">
-  Shrink, trim, convert, caption and send video and sound,<br>
+  Shrink, trim, convert, caption, clean up, colour and send video and sound,<br>
   from one glowing bubble.
 </p>
 
 ---
 
 Medipulator is a calm front end to [ffmpeg](https://ffmpeg.org). Drop files
-on the bubble and choose what they're **for** or what they should become.
-Medipulator shows how big the result will be before you start, lets you trim
-on a filmstrip, compares the quality up close, and sends the result to
-wherever it needs to go. The controls fade away when you're watching.
+on the bubble, then choose two things: what they should become (**as**) and
+what to do to them on the way (**with**). Medipulator shows how big the
+result will be before you start. You can trim on a filmstrip, hear and see
+the changes live while it plays, and compare the quality up close. When
+it's done, it sends the result wherever it needs to go. The controls fade
+away while you're watching.
 
 It's written in Rust with [GPUI](https://www.gpui.rs) and runs on Linux, macOS
 and Windows. **This is an early test version.** See [Testing](#testing).
+
+<p align="center">
+  <img src="docs/screenshots/studio.png" width="820" alt="The studio with two recordings and a video: what it becomes on the left, what to do to it on the right, the bubble showing the video, the filmstrip below">
+</p>
 
 ## Install
 
@@ -35,64 +41,131 @@ unzip it, and run `Medipulator.exe`.
 It needs [ffmpeg](https://ffmpeg.org) (included on Windows). For details, other
 systems and building it yourself, see **[INSTALL.md](INSTALL.md)**.
 
-**Updates** (from 0.2.0): once a day it asks GitHub whether there's a newer
-release. When there is, a small "Update to …" appears at the top right; a
-click downloads it, checks it was signed by this project's release key,
-swaps it in and restarts. Nothing installs without that click, and the
-check sends nothing but the request itself. `MEDIPULATOR_UPDATES=0` turns it
-off. Copies built from source never check.
-
-<p align="center">
-  <img src="docs/screenshots/studio.png" width="820" alt="The studio: a video in the bubble, presets on the left with their sizes, conversions on the right, the filmstrip below">
-</p>
+**Updates (from 0.2.0):**
+- **The check:** once a day, Medipulator asks GitHub whether there's a newer release. The check sends nothing but the request itself.
+- **The update:** when there is one, a small **Update to …** appears at the top right. A click downloads it, checks it was signed by this project's release key, swaps it in and restarts. Nothing installs without that click.
+- **Turning it off:** set `MEDIPULATOR_UPDATES=0`. Copies built from source never check.
 
 ---
 
 ## What it does
 
-### For…: presets with the size up front
+### As: what it becomes
 
-| Preset | What you get |
+The size of the result is shown before you start. For video, Medipulator gets
+it by encoding a few real seconds in that preset, not by guessing.
+
+| As | What you get |
 |---|---|
-| **Smaller** | H.264, at most 1920 px |
-| **WhatsApp** | 720p, small |
-| **Email** | under 25 MB |
+| **Good and small** | H.264, at most 1920 px: looks good, a fair size |
+| **WhatsApp** | 720p, 30 fps, small |
+| **Email** | under 25 MB, whatever it takes |
 | **Discord** | under 10 MB |
-| **Instagram** | at most 1920 px, 30 fps |
-| **YouTube** | upload quality |
-| **Archive** | HEVC, about half the size |
+| **Instagram** | at most 1920 px, 30 fps, the bitrate it likes |
+| **YouTube** | upload quality: barely touched |
+| **Archive** | HEVC, about half the size at the same look |
+| **MP4 (as is)** | plays anywhere; copied untouched when nothing changes |
+| **Just the sound** | MP3, WAV or FLAC (scroll or click the format) |
+| **Join** | two or more files into one, in the order along the top |
+| **Web loop** | an animated WebP, silent |
+| **WebP** | pictures, smaller |
 
-Under each preset is an estimate of the result's size. Medipulator gets it by
-encoding a few real seconds of your video in that preset, not by guessing.
-**Compare quality** (or **C**) shows the original beside that sample, 1:1 at
-the spot with the most detail. **Z** switches between the close-up and the
-whole frame.
+**Also** adds side files: subtitles (**.srt**, named to match, so players find
+them), a transcript (**.txt**), or the sound as **.mp3** beside it.
 
 <p align="center">
-  <img src="docs/screenshots/compare.png" width="640" alt="Compare quality: the original on the left of the line, the Discord version on the right">
+  <img src="docs/screenshots/recordings.png" width="820" alt="Two recordings: Just the sound as MP3 with Normalise on, and finished jobs below, one sent to a web gallery with its link copied">
 </p>
 
-### Into…: other kinds of file
+### With: what to do to it
 
-- **Join:** two or more videos (or recordings) into one, in the order shown.
-- **Just the sound** (MP3), **Sound as WAV**, **Web loop** (an animated WebP,
-  silent), **Make MP4**, and pictures to WebP.
-- **No pauses:** cuts out the silences. Good for talks and voice notes.
-- **Captioned:** burns the words into the video.
-- **Subtitles:** an SRT file.
-- **Transcript:** the words as plain text.
+Everything you switch on is heard and seen **while it plays**. So what you
+watch in the theatre is what gets made. **C** switches between the original
+sound and the changed one (A/B).
 
-Captions, subtitles and transcripts use NVIDIA's Parakeet speech model
-(English), which runs on your own computer: nothing is sent anywhere. It
-downloads once, the first time you use one of them (about 660 MB).
+**For sound:**
 
-### Send to…: uploads from inside the app
+- **Normalise:** as loud as where it's going expects (−16 LUFS for most
+  things). It lowers loud files as well as raising quiet ones, and keeps
+  the peaks under −1.5 dB. Caught peaks turn green on the waveform.
+- **Level voices:** every voice as loud as the loudest. Made for interviews
+  recorded without a microphone each.
+- **Clean up:** turns down steady background noise: fans, hiss, the room.
+- **Remove hum:** takes out mains hum (50 or 60 Hz, found for you) and
+  rumble.
+- **Repair clipping:** rebuilds the flattened peaks where a recording
+  distorted. It's offered only when the file really clipped (WAV, FLAC,
+  AIFF).
+- **De-ess:** softens sharp "s" sounds and leaves the rest of the voice
+  alone.
+- **Both ears:** for a recording with sound on one side only.
+- **EQ:** your own curve. Drag a point, scroll for a wider or narrower band,
+  double-click to flatten it.
+
+A **VU meter** at the side shows the level. The bubble pulses with it and
+flashes red at the edges when the sound goes over. Marks along the top of
+the waveform show where.
+
+<p align="center">
+  <img src="docs/screenshots/sound.png" width="820" alt="A recording in the theatre: a glowing waveform, the sound actions as pills, and the EQ curve with its five points">
+</p>
+
+**For the picture:**
+
+- **No pauses:** cuts out the silences; picture and sound stay together.
+- **Captions:** the words drawn into the picture.
+- **Stabilise:** smooths out the shake.
+- **Turn:** a quarter, a half, or mirrored. When nothing else changes, it
+  only re-tags the file, so the picture is left untouched.
+- **Reframe:** 9:16, 4:5, 1:1 or 16:9. Drag the frame over the video, and
+  resize it from its corners.
+- **Speed:** 0.5×, 1.5× or 2×. Voices keep their pitch, and captions follow.
+- **Brighten:** a gentle lift for dark footage, worked out from the picture.
+- **Colour:** exposure, brightness, contrast, midtones, saturation, warmth,
+  tint and vignette, on glowing dials over the video. **Auto** adds Brighten's
+  lift, worked out from the picture, and **Reset** clears the dials.
+- **Fade in and out:** from black and to black, the sound too.
+
+Captions, subtitles, transcripts and Level voices use speech models (NVIDIA's
+Parakeet, English) that run on your own computer: nothing is sent anywhere.
+They download once, the first time you use them.
+
+<p align="center">
+  <img src="docs/screenshots/colour.png" width="820" alt="A video in the theatre with the Colour dials over its right side, the Colour and Sound buttons, and the filmstrip and waveform below">
+</p>
+
+### The theatre
+
+Press **Space** (or click the filmstrip) and the video fills the window. Its
+filmstrip and waveform sit along the bottom, and the controls fade while it
+plays.
+
+- **Playing:** **Space** plays and pauses. Click anywhere on the timeline to
+  jump there; it keeps playing if it was playing.
+- **Trimming:** drag the ends to trim. **I** and **O** set the start and
+  end at the playhead.
+- **Stepping:** **←/→** step a second (**Shift** for five).
+- **Panels:** **G** opens the Colour dials, and **S** opens the sound panel:
+  its actions and the EQ. They're also the two round buttons at the bottom
+  right.
+
+### Compare quality
+
+**Compare quality** (or **C**) shows the original beside the result, split by
+a line that follows the pointer. It shows them 1:1 at the spot with the most detail, as
+it will be watched. **Z** switches to the whole frame.
+
+<p align="center">
+  <img src="docs/screenshots/compare.png" width="640" alt="Compare quality: the original on the left of the line, Good and small with Colour on the right, with each one's size">
+</p>
+
+### Send to: uploads from inside the app
 
 - **Your own places:** add an FTP, FTPS or WebDAV server with **+**, test the
   connection, and save it. Passwords go in the system keyring, never in a
   file.
-- **One click:** clicking a place sends the original. If a preset is chosen,
-  it converts first and sends the result.
+- **One click:** clicking a place sends the original. If an *as* is
+  chosen, it makes that first and sends the result.
 - **The link:** when a place has a web address, the link to the uploaded file
   is copied for you. Clicking the finished job opens it.
 - **AllinGallery:** a card asks for the title, tags and caption first.
@@ -107,23 +180,14 @@ Drop files or folders on the bubble. Clicking it opens a chooser for
 **files**; **Shift+click** (or **Ctrl+Shift+O**) chooses a **folder**. From a
 folder, only video, sound and pictures are taken.
 
-### Trimming and the theatre
-
-- **Trimming:** drag the ends of the filmstrip. Press **Space** to watch.
-- **The theatre:** the video fills the window, with its waveform beneath.
-  **I** and **O** set the start and end at the playhead. **←/→** step by a
-  second (**Shift** for five), and **Esc** comes back.
-
-<p align="center">
-  <img src="docs/screenshots/theatre.jpg" width="820" alt="The theatre: the video fills the window, with the filmstrip and a glowing waveform along the bottom">
-</p>
-
 ### Several files at once
 
-Drop more files and they line up as chips along the top of the window. **Tab** moves between
-them, **Ctrl+←/→** reorders them, and × removes one. A preset applies to
-every file it fits; "2 of 3" on a preset means one of the files isn't
-suitable for it.
+- **The tray:** more files line up as chips along the top. **Tab** moves
+  between them, **Ctrl+←/→** reorders them, and × takes one out.
+- **What's offered:** the choices follow the file picked in the tray, so a
+  recording shows only what can be done to sound.
+- **What's made:** whatever you choose applies to every file it fits. "1/3"
+  means it fits one file of three.
 
 ### Jobs
 
@@ -133,8 +197,10 @@ your file manager.
 
 ### Speed
 
-- **NVIDIA graphics card:** Medipulator encodes (and plays 4K/8K) on the card
-  when it can, and falls back to the processor if not.
+- **NVIDIA graphics card:** Medipulator decodes and encodes on the card when
+  it can (and plays 4K/8K smoothly), and falls back to the processor if not.
+- **Effects at the result's size:** on a 4K source made smaller, the effects
+  run after it's shrunk. That's about five times faster.
 - **Background priority:** background work runs at low priority, so
   playback stays smooth.
 
@@ -151,12 +217,14 @@ that menu, and each opens just the little progress bubble.
 | Key | What it does |
 |---|---|
 | **Space** | watch (the theatre); pause and play inside it |
-| **Enter** | start the chosen preset |
+| **Enter** | start |
 | **Esc** | back, step by step; on an empty window, closes it |
-| **C** | compare quality |
+| **C** | compare quality; while sound is changed, the original ↔ as made |
 | **Z** | in compare: close-up ↔ whole frame |
 | **I / O** | in the theatre: trim start / end at the playhead |
 | **← / →** | in the theatre: a second back/on (Shift: five) |
+| **G** | in the theatre: the Colour dials |
+| **S** | in the theatre: the sound panel |
 | **Tab / Shift+Tab** | next / previous file |
 | **Ctrl+← / Ctrl+→** | move the chosen file earlier / later |
 | **Ctrl+O** | choose files |
@@ -178,11 +246,14 @@ Thank you for trying it! Things that would help most:
 
 ### Known gaps
 
-- **Mac and Windows** builds are new and lightly tried.
+- **Mac and Windows** builds are new and lightly tried. Updating from inside
+  the app has been proven on Linux so far.
 - **No right-click menu** on Mac or Windows. Drop files on the window.
 - **Mac:** no graphics-card encoding yet, so it's slower there. Files dropped
   on the Dock icon aren't picked up.
 - **Unsigned builds:** macOS and Windows warn the first time (see
-  INSTALL.md).
+  INSTALL.md). Updates are signed, and checked by the app itself.
 - **English only:** speech is English only for now.
 - **No SFTP:** places don't support SFTP yet.
+- **Effects on the graphics card:** filters run on the processor; the card
+  decodes and encodes.

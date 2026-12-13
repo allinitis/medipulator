@@ -1,9 +1,69 @@
 # Medipulator: project status
 
 
-*Last updated: 13 December 2026 (0.2.2: Repair clipping, De-ess, caught peaks; seek keeps playing)*
+*Last updated: 13 December 2026: 0.2.2 released; README rewritten with new screenshots*
 
 A gentle front end to ffmpeg, in Rust + GPUI. The soap bubble is copied from Dictate (`src/bubble.rs`) and allowed to drift; it gained a glowing progress liquid (`Params::fill`) and a picture seen through it like a lens (`Params::inside`).
+
+## Where things stand (13 Dec 2026)
+
+**Released:** [v0.2.2](https://github.com/allinitis/medipulator/releases/tag/v0.2.2) is the latest, for Linux (x86_64), macOS (Apple silicon) and Windows. The earlier releases are 0.1.0 (11 Dec), 0.2.0 and 0.2.1 (13 Dec).
+
+**Updating:**
+- From 0.2.0 on, copies update themselves (`src/update.rs`, "Updates from inside the app" below).
+- 0.2.0 → 0.2.1 was proven for real on the user's second Linux machine: the chip appeared, it downloaded, and it restarted.
+- Mac and Windows updating is still unproven.
+- Copies on 0.1.0 need reinstalling by hand once.
+
+**The app now:**
+- **As** (what it becomes): Good and small, WhatsApp, Email, Discord, Instagram, YouTube, Archive, MP4 (as is), Just the sound (MP3, WAV, FLAC), Join, Web loop, WebP. **Also** adds side files: .srt, .txt, .mp3.
+- **With, for sound:**
+  - Normalise, Level voices, Clean up, Remove hum, Repair clipping (offered only when a file really clipped), De-ess, Both ears (offered only for one-sided files), EQ.
+  - All heard live while playing.
+  - A VU meter, and the bubble flashing red on overs. Caught peaks turn green.
+- **With, for the picture:** No pauses, Captions, Stabilise, Turn, Reframe (a draggable, resizable frame), Speed, Brighten, Colour (eight dials), Fade. All seen live in the theatre.
+- **The theatre:**
+  - Controls fade over video.
+  - Icon buttons for Colour (G) and Sound (S).
+  - A/B with C.
+  - Seeking while playing carries on playing.
+- **Several files:** the columns follow the file chosen in the tray, with counts like "1/3".
+- **Speed:**
+  - Colour work is drawn on the player's decoding thread.
+  - Exports apply effects after the shrink: 5.6× faster on 4K.
+  - The graphics card (NVENC, CUDA) decodes and encodes.
+- **Send to:** FTP, FTPS, WebDAV and AllinGallery, with links copied.
+
+**Seen live by the user:** everything up to 0.2.1:
+- the as/with screen, the sound and picture actions, the EQ and meter;
+- the Colour dials and icon buttons, Compare quality;
+- the update chip;
+- the per-file columns.
+
+**Not yet confirmed:** 0.2.2's green caught marks, De-ess and Repair clipping on screen, and seeking while playing.
+
+**Making a release:**
+1. Bump `version` in Cargo.toml and commit.
+2. Push `main`, then a `vX.Y.Z` tag.
+3. GitHub builds all three, signs each package and writes `version.txt`, then makes a draft (about 10 minutes).
+4. Download the draft. `medipulator verify FILE` must say "signed by the release key" for all three.
+5. Publish it (`gh release edit vX.Y.Z --draft=false`).
+
+**The signing key:**
+- The private half is at `~/.config/medipulator-release/signing-key` and in the repository secret `MEDIPULATOR_SIGNING_KEY`.
+- Losing it strands every installed copy's updater. Keep a backup.
+
+**The README:**
+- Rewritten 13 Dec around as/with, with six new screenshots in `docs/screenshots/` (studio, recordings, sound, colour, compare, new-place). `theatre.jpg` is gone.
+- The screenshots were taken over the user's own desktop: a translucent window, a text file and folder names show faintly behind.
+
+**Ideas not yet built:**
+- **Sound:** Remove clicks (adeclick), Even out (a compressor), one-tap EQ shapes (Voice, Warm, Air, Phone), a live spectrum behind the EQ.
+- **Effects on the graphics card:** would need libplacebo or CUDA filters, which depend on each ffmpeg build.
+- **Mac:** VideoToolbox encoding, files dropped on the Dock, a Finder Quick Action.
+- **Windows:** a "Send to" menu entry.
+- **Speech:** other languages, speaker labels, a soft subtitle track.
+- **Places:** SFTP.
 
 ## Agreed order (11 Dec)
 
@@ -224,7 +284,7 @@ This machine can't build for Windows (no Windows Rust std) or macOS (no SDK; GPU
   - macOS's curl may lack FTP, unverified.
   - BtbN ffmpeg is GPL: fine for personal use; think before public distribution.
 
-## As / with: recipes (phase 1 of the rework, built 12 Dec, NOT yet seen live)
+## As / with: recipes (phase 1 of the rework, built 12 Dec, since seen live)
 
 The user's brief: the old columns mixed outputs, content changes and side files, and `Studio::selected` was one `Verb`, so WhatsApp + no pauses + captions was impossible. Three phases, stopping after each for the user to look: **1. the recipe model and the new screen (done)**, 2. sound actions (Level voices, Normalise, Clean up, Remove hum, Both ears), 3. picture actions (Stabilise, Turn, Reframe, Speed, Brighten, Fade).
 
@@ -309,7 +369,7 @@ The user's brief: the old columns mixed outputs, content changes and side files,
 - A voice with De-ess.
 - Click around the timeline while playing.
 
-## Updates from inside the app; 0.2.0 ready to tag (13 Dec)
+## Updates from inside the app; 0.2.0 (13 Dec, released; proven 0.2.0 → 0.2.1 on Linux)
 
 - **`src/update.rs`.**
   - **The check:** once every 20 h, the app reads `version.txt` from GitHub's latest release, in the background. The result is kept in `update.json` in the config folder; a failed check also waits.
@@ -358,7 +418,7 @@ The user asked whether processing could use the graphics card. It already does a
   - SSIM between the two is 0.959: Stabilise now measures the shake on the smaller picture, so its smoothed path differs slightly.
 - **Not done:** the effects themselves on the card. That would need ffmpeg's Vulkan (libplacebo) or CUDA filters, which depend on how each tester's ffmpeg was built, and differ again on Mac and Windows.
 
-## Icon buttons, and smooth playback with effects (13 Dec, NOT yet seen live)
+## Icon buttons, and smooth playback with effects (13 Dec, since seen live)
 
 - **Two icon buttons** over a video in the theatre, above the timeline's right end, with no words: **Colour** (three crossing red, green and blue lights) and **Sound** (an equaliser's bars). They're round glass, lit with a halo while their panel is open or their actions are on, and show a word and its key on hover.
   - **Colour (or G):** turns Colour on and shows the dials, or shows or hides them.
@@ -370,7 +430,7 @@ The user asked whether processing could use the graphics card. It already does a
 
 **What to look at:** the two buttons (hover, click, G and S). Then turn on lots of colour plus Normalise and Level voices, and play: it should stay smooth.
 
-## Colour dials, a resizable frame, controls that fade (13 Dec, NOT yet seen live)
+## Colour dials, a resizable frame, controls that fade (13 Dec, since seen live)
 
 From the user's screenshot: Reframe's frame couldn't be reached at the top or bottom (the timeline and the clock sat over it). They also asked for controls that fade in on a mouse move and out while just watching, and "very sexy" colour controls, perhaps timer dials.
 
@@ -410,7 +470,7 @@ From the user's screenshot: Reframe's frame couldn't be reached at the top or bo
 3. Colour on: the dials. Turn them while it plays; try Auto and Reset; double-click one.
 4. Make one with Colour and Reframe, and compare it with the preview.
 
-## Live previews: Turn, Brighten, Speed (13 Dec, NOT yet seen live)
+## Live previews: Turn, Brighten, Speed (13 Dec, since seen live)
 
 The theatre now shows the picture actions as they'll be made, playing or paused:
 - **Turn and Brighten** are applied while each frame becomes an image (`Picture::render_styled`): the turn as a remapping of pixels, then Brighten's curve on the brightness with the colour around it scaled, as `eq` does. Each shown frame keeps its decoded pixels, so changing either redraws at once without decoding again. Turned sideways, the theatre (and the window, which takes the video's shape) uses the turned shape, and Reframe's frame is drawn turned: a drag moves it the way the pointer goes.
@@ -439,7 +499,7 @@ The brief's last open item: Compare quality should compare the whole recipe, so 
 
 **What to look at:** the interview with Level voices: theatre, Space, then C back and forth. The quiet voice should drop away on A.
 
-## Phase 3: picture actions (13 Dec, NOT yet seen live)
+## Phase 3: picture actions (13 Dec, since seen live)
 
 Committed and pushed before this phase as c961256 (phases 1–2, the meter, the layout fixes); CI green on all three systems.
 
@@ -481,7 +541,7 @@ Six actions in the "with" column. Slot order: No pauses, Captions, Stabilise, Tu
 
 **Not done:** (live previews of Turn, Brighten and Speed came next, below.) No smooth slow motion. Stabilise and Turn aren't offered when joining.
 
-## Layout fixes and the meter (13 Dec, small hours, NOT yet seen live)
+## Layout fixes and the meter (13 Dec, small hours, since seen live)
 
 From the user's screenshot (a video plus a recording, with "more" open on "as"): the columns ran into the sentence, the filmstrip and the job list; the sentence overlapped both columns; the name line sat on the filmstrip; commas floated (" , "); labels were cut off ("Good and sma…").
 
@@ -502,7 +562,7 @@ From the user's screenshot (a video plus a recording, with "more" open on "as"):
 2. Play something loud in the theatre: the meter moves, the bubble pulses, red arcs flash on overs, and red marks appear along the top of the waveform where it went over. Turn on Normalise: the overs should stop.
 3. A file that clips in itself shows dim red ticks along the top before you play it.
 
-## Phase 2b: Level voices, and the sound panel over videos (built 12 Dec, late night, NOT yet seen live)
+## Phase 2b: Level voices, and the sound panel over videos (built 12 Dec, late night, since seen live)
 
 - **Level voices** (`level.rs`; id `level`, glyph ⇅), the brief's headline sound action:
   - **Who speaks when:** NVIDIA's Sortformer diarization, through `parakeet-rs`'s `sortformer` feature (now on in Cargo.toml). The model is the one Dictate uses: found in Medipulator's models folder or in Dictate's, otherwise downloaded on the first make (~400 MB, from `altunenes/parakeet-rs` on Hugging Face) as a share of the progress bar.
@@ -531,7 +591,7 @@ From the user's screenshot (a video plus a recording, with "more" open on "as"):
 3. A video in the theatre: "♪ Sound" (or S) opens the panel over the picture. Drag the EQ while it plays.
 4. Make one, and listen for pumping in the pauses or a clipped first syllable at a turn.
 
-## Phase 2a: sound actions and the EQ (built 12 Dec, night, NOT yet seen live)
+## Phase 2a: sound actions and the EQ (built 12 Dec, night, since seen live)
 
 The user asked for Normalise "and other effects" in the theatre, plus an EQ whose points can be dragged while it plays. That's the brief's phase 2 minus Level voices, so it's split: **2a (this)** is Normalise, Clean up, Remove hum, Both ears and the EQ; **2b (next)** is Level voices (speaker separation from Dictate's Sortformer, per-speaker gain, its synthetic-interview test).
 
@@ -572,7 +632,7 @@ The user asked for Normalise "and other effects" in the theatre, plus an EQ whos
 
 **Not done:** A live spectrum behind the EQ curve (would look good; the analyser could come from the player's samples). Normalise's live gain doesn't account for what the EQ adds.
 
-## Fixes after the springs (12 Dec, night, NOT yet seen live)
+## Fixes after the springs (12 Dec, night, since seen live)
 
 - **File chips couldn't be clicked.** The invisible strip for dragging the window by its top edge was drawn *over* them, so pressing a chip started a window move. The strip is now underneath everything. The chips sit just above the heading (`header_top`); with several files the heading keeps 64 px clear above it.
 - **The waveform: two looks.** A first try (three stacked low/mid/high layers) was truthful but lost the beauty, so it's gone. Now:
@@ -590,7 +650,7 @@ The user asked for Normalise "and other effects" in the theatre, plus an EQ whos
 4. Opening the theatre: the strip stretches, then the ribbons appear about 150 ms after it settles. Is that switch visible?
 5. The small strip: should be exactly as before.
 
-## Springs instead of easing (built 12 Dec, late evening, NOT yet seen live)
+## Springs instead of easing (built 12 Dec, late evening, since seen live)
 
 The user's brief: `paint::ease` has no velocity (every motion starts at full speed, never overshoots, and turns round instantly), and the droplets' smoothstep stagger looked wrong when the panel folded back mid-bloom.
 
@@ -646,12 +706,11 @@ The user's brief: `paint::ease` has no velocity (every motion starts at full spe
 
 ## Future (user, 11 Dec)
 
-- Previews and estimated sizes for every conversion, not only the presets and audio. Also clarify "1 of 2" (which file fits).
-- An interface rework as options fill up (the user has changes in mind; wait for them).
+- Previews and estimated sizes for every conversion, not only the presets and audio. "1 of 2" now has the per-file columns beside it (13 Dec).
+- ~~An interface rework as options fill up~~: done as as/with (12–13 Dec).
 
 ## Known / to check live
 
-- Not yet seen live: the bloom, the filmstrip, compare, the picture in the bubble.
 - MP4 stream copy with a trim cuts at keyframes (not exact).
 - gpui atlas: bubble frames are kept ~250 ms before being freed (`paint::Cache`); freeing at once panicked.
 - Filmstrip / compare images are never freed from the atlas (small).
