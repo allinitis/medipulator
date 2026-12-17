@@ -1,13 +1,13 @@
 # Medipulator: project status
 
 
-*Last updated: 17 December 2026: Stems on branch `stems`, tried in the app by the user, with a gallery of the songs sent to a place; not yet released. A Windows fix for flashing console windows pushed to main*
+*Last updated: 17 December 2026: 0.3.0 released: Stems (songs split into their parts, a player page, a gallery of the songs sent to a place), sending what's just been made, and the Windows fix for flashing console windows*
 
 A gentle front end to ffmpeg, in Rust + GPUI. The soap bubble is copied from Dictate (`src/bubble.rs`) and allowed to drift; it gained a glowing progress liquid (`Params::fill`) and a picture seen through it like a lens (`Params::inside`).
 
-## Where things stand (13 Dec 2026)
+## Where things stand (17 Dec 2026)
 
-**Released:** [v0.2.2](https://github.com/allinitis/medipulator/releases/tag/v0.2.2) is the latest, for Linux (x86_64), macOS (Apple silicon) and Windows. The earlier releases are 0.1.0 (11 Dec), 0.2.0 and 0.2.1 (13 Dec).
+**Released:** [v0.3.0](https://github.com/allinitis/medipulator/releases/tag/v0.3.0) is the latest (17 Dec), for Linux (x86_64), macOS (Apple silicon) and Windows. The earlier releases are 0.1.0 (11 Dec), 0.2.0, 0.2.1 and 0.2.2 (13 Dec). For 0.3.0 the macOS job first failed because GitHub found no Mac runner for 15 minutes; `gh run rerun --failed` built it.
 
 **Updating:**
 - From 0.2.0 on, copies update themselves (`src/update.rs`, "Updates from inside the app" below).
@@ -16,7 +16,7 @@ A gentle front end to ffmpeg, in Rust + GPUI. The soap bubble is copied from Dic
 - Copies on 0.1.0 need reinstalling by hand once.
 
 **The app now:**
-- **As** (what it becomes): Good and small, WhatsApp, Email, Discord, Instagram, YouTube, Archive, MP4 (as is), Just the sound (MP3, WAV, FLAC), Stems (branch `stems`: 4 parts, 4 · finest, 6 parts, voice + band), Join, Web loop, WebP. **Also** adds side files: .srt, .txt, .mp3.
+- **As** (what it becomes): Good and small, WhatsApp, Email, Discord, Instagram, YouTube, Archive, MP4 (as is), Just the sound (MP3, WAV, FLAC), Stems (4 parts, 4 · finest, 6 parts, voice + band), Join, Web loop, WebP. **Also** adds side files: .srt, .txt, .mp3.
 - **With, for sound:**
   - Normalise, Level voices, Clean up, Remove hum, Repair clipping (offered only when a file really clipped), De-ess, Both ears (offered only for one-sided files), EQ.
   - All heard live while playing.
@@ -32,7 +32,7 @@ A gentle front end to ffmpeg, in Rust + GPUI. The soap bubble is copied from Dic
   - Colour work is drawn on the player's decoding thread.
   - Exports apply effects after the shrink: 5.6× faster on 4K.
   - The graphics card (NVENC, CUDA) decodes and encodes.
-- **Send to:** FTP, FTPS, WebDAV and AllinGallery, with links copied. Stems folders go up as a page (branch `stems`).
+- **Send to:** FTP, FTPS, WebDAV and AllinGallery, with links copied. Stems folders go up as a page, with a gallery of every song in the place.
 
 **Seen live by the user:** everything up to 0.2.1:
 - the as/with screen, the sound and picture actions, the EQ and meter;
