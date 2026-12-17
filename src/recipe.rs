@@ -70,6 +70,72 @@ impl SoundFormat {
     }
 }
 
+/// How a song is split into stems (`Output::Stems`): which Demucs model,
+/// and into what.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Split {
+    /// Vocals, drums, bass, other (htdemucs): quick.
+    Four,
+    /// The same four, with the fine-tuned models (htdemucs_ft): about four
+    /// times slower, a little cleaner.
+    Finest,
+    /// Adds guitar and piano (htdemucs_6s). The piano is the weak one.
+    Six,
+    /// Vocals and everything else: a cappella and karaoke.
+    Vocals,
+}
+
+impl Split {
+    pub const ALL: [Split; 4] = [Split::Four, Split::Finest, Split::Six, Split::Vocals];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Split::Four => "stems",
+            Split::Finest => "stems-finest",
+            Split::Six => "stems-6",
+            Split::Vocals => "stems-vocals",
+        }
+    }
+
+    /// The chip's word.
+    pub fn label(self) -> &'static str {
+        match self {
+            Split::Four => "4 parts",
+            Split::Finest => "4 · finest",
+            Split::Six => "6 parts",
+            Split::Vocals => "voice + band",
+        }
+    }
+
+    /// The Demucs model.
+    pub fn model(self) -> &'static str {
+        match self {
+            Split::Four | Split::Vocals => "htdemucs",
+            Split::Finest => "htdemucs_ft",
+            Split::Six => "htdemucs_6s",
+        }
+    }
+
+    /// The parts it makes, in Demucs's own names.
+    pub fn stems(self) -> &'static [&'static str] {
+        match self {
+            Split::Four | Split::Finest => &["vocals", "drums", "bass", "other"],
+            Split::Six => &["vocals", "drums", "bass", "guitar", "piano", "other"],
+            Split::Vocals => &["vocals", "no_vocals"],
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|&s| s == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
+    pub fn prev(self) -> Self {
+        let i = Self::ALL.iter().position(|&s| s == self).unwrap_or(0);
+        Self::ALL[(i + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
 /// What the file becomes. Exactly one per recipe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Output {
@@ -89,6 +155,9 @@ pub enum Output {
     /// MP4, otherwise as it is (stream copy when nothing changes).
     Mp4,
     Sound(SoundFormat),
+    /// The sound split into its parts (Demucs), in a folder with a page
+    /// that plays them together.
+    Stems(Split),
     /// A short silent animated WebP.
     Loop,
     /// A still picture as WebP.
@@ -96,7 +165,7 @@ pub enum Output {
 }
 
 /// Every output, in the order of the column's slots.
-pub const OUTPUTS: [Output; 12] = [
+pub const OUTPUTS: [Output; 13] = [
     Output::Join,
     Output::Good,
     Output::WhatsApp,
@@ -107,6 +176,7 @@ pub const OUTPUTS: [Output; 12] = [
     Output::Archive,
     Output::Mp4,
     Output::Sound(SoundFormat::Mp3),
+    Output::Stems(Split::Four),
     Output::Loop,
     Output::Webp,
 ];
@@ -115,7 +185,7 @@ impl Output {
     /// Its slot in the column (the sound's format doesn't move it).
     pub fn slot(self) -> usize {
         let same = |o: Output| match (o, self) {
-            (Output::Sound(_), Output::Sound(_)) => true,
+            (Output::Sound(_), Output::Sound(_)) | (Output::Stems(_), Output::Stems(_)) => true,
             (a, b) => a == b,
         };
         OUTPUTS.iter().position(|&o| same(o)).unwrap_or(0)
@@ -134,6 +204,7 @@ impl Output {
             Output::Archive => "archive",
             Output::Mp4 => "mp4",
             Output::Sound(f) => f.ext(),
+            Output::Stems(s) => s.id(),
             Output::Loop => "loop",
             Output::Webp => "webp",
         }
@@ -147,6 +218,9 @@ impl Output {
             "wav" => return Some(Output::Sound(SoundFormat::Wav)),
             "flac" => return Some(Output::Sound(SoundFormat::Flac)),
             _ => {}
+        }
+        if let Some(s) = Split::ALL.into_iter().find(|sp| sp.id() == s) {
+            return Some(Output::Stems(s));
         }
         OUTPUTS.into_iter().find(|o| o.id() == s && *o != Output::Join)
     }
@@ -163,6 +237,7 @@ impl Output {
             Output::Archive => "Archive",
             Output::Mp4 => "MP4 (as is)",
             Output::Sound(_) => "Just the sound",
+            Output::Stems(_) => "Stems",
             Output::Loop => "Web loop",
             Output::Webp => "WebP",
         }
@@ -177,6 +252,7 @@ impl Output {
             Output::Archive => "To keep".into(),
             Output::Mp4 => "As MP4".into(),
             Output::Sound(f) => format!("Just the sound, as {}", f.label()),
+            Output::Stems(s) => format!("As stems, {}", s.label()),
             Output::Loop => "As a web loop".into(),
             o => format!("As {}", o.label()),
         }
@@ -196,6 +272,10 @@ impl Output {
             Output::Mp4 => "plays anywhere · copied untouched when nothing changes",
             Output::Sound(SoundFormat::Mp3) => "MP3 · scroll or click the format for WAV or FLAC",
             Output::Sound(_) => "lossless · scroll or click the format to change it",
+            Output::Stems(Split::Four) => "vocals, drums, bass, other · a page that plays them · scroll or click for more",
+            Output::Stems(Split::Finest) => "the same four, cleaner · about four times slower",
+            Output::Stems(Split::Six) => "adds guitar and piano · the piano is the weakest",
+            Output::Stems(Split::Vocals) => "the voice, and everything else: a cappella and karaoke",
             Output::Loop => "animated WebP · silent · 480 px",
             Output::Webp => "quality 82",
         }
@@ -220,7 +300,7 @@ impl Output {
     pub fn fits(self, m: &Media) -> bool {
         match self {
             Output::Join => false,
-            Output::Sound(_) => m.has_audio && m.kind != Kind::Image,
+            Output::Sound(_) | Output::Stems(_) => m.has_audio && m.kind != Kind::Image,
             Output::Webp => m.kind == Kind::Image,
             _ => m.kind == Kind::Video,
         }
@@ -240,12 +320,14 @@ impl Output {
 
     /// Makes a video (not sound alone, not a picture).
     pub fn is_video(self) -> bool {
-        !matches!(self, Output::Sound(_) | Output::Webp | Output::Join)
+        !matches!(self, Output::Sound(_) | Output::Stems(_) | Output::Webp | Output::Join)
     }
 
     pub fn extension(self) -> &'static str {
         match self {
             Output::Sound(f) => f.ext(),
+            // A folder.
+            Output::Stems(_) => "",
             Output::Loop | Output::Webp => "webp",
             _ => "mp4",
         }
@@ -256,6 +338,7 @@ impl Output {
         match self {
             Output::Good => Some("small".into()),
             Output::Loop => Some("loop".into()),
+            Output::Stems(_) => Some("stems".into()),
             o if o.plan().is_some() => Some(o.label().to_lowercase()),
             _ => None,
         }
@@ -283,6 +366,12 @@ impl Output {
             (Output::Sound(SoundFormat::Mp3), _) => bytes_at(190.0),
             (Output::Sound(SoundFormat::Wav), _) => bytes_at(1411.0),
             (Output::Sound(SoundFormat::Flac), _) => bytes_at(850.0),
+            // The parts and the original as MP3s for the page, the parts as
+            // WAV beside them.
+            (Output::Stems(s), _) => {
+                let n = s.stems().len() as f64;
+                bytes_at(192.0 * (n + 1.0) + 1411.0 * n)
+            }
             (Output::Mp4, _) if plain && copyable(m) => Some((m.size as f64 * share) as u64),
             _ => None,
         }
@@ -574,7 +663,8 @@ impl Action {
         match (self, output?) {
             (_, Output::Join) => Some("not when joining, yet"),
             (_, Output::Webp) => Some("a still picture has no time to change"),
-            (Action::Captions, Output::Sound(_)) => Some("just the sound has nowhere to show words"),
+            (Action::Captions, Output::Sound(_) | Output::Stems(_)) => Some("just the sound has nowhere to show words"),
+            (a, Output::Stems(_)) if a.is_picture() => Some("stems have no picture"),
             (a, Output::Loop) if a.is_sound() => Some("a web loop has no sound"),
             (a, Output::Sound(_)) if a.is_picture() => Some("just the sound has no picture"),
             _ => None,
@@ -992,6 +1082,7 @@ impl Extra {
         match (self, output?) {
             (_, Output::Join) => Some("not when joining, yet"),
             (Extra::Mp3, Output::Sound(SoundFormat::Mp3)) => Some("the main file is already the sound as MP3"),
+            (Extra::Mp3, Output::Stems(_)) => Some("the stems folder has the whole sound as MP3 already"),
             _ => None,
         }
     }
@@ -1306,6 +1397,9 @@ impl Recipe {
         let input = &m.path;
         let dir = input.parent().unwrap_or(Path::new("."));
         let ext = output.extension();
+        let unique = |dir: &Path, base: &str, ext: &str, input: &Path| {
+            if ext.is_empty() { unique_dir(dir, base) } else { unique(dir, base, ext, input) }
+        };
         if let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) {
             let clean: String = name.chars().map(|c| if c == '/' || c == '\0' { '-' } else { c }).collect();
             return Some(unique(dir, &clean, ext, input));
@@ -1335,6 +1429,17 @@ impl Recipe {
         }
         unique(dir, &stem, extra.ext(), &m.path)
     }
+}
+
+/// `dir/base` (a folder to be), or `dir/base 2` … if that's taken.
+fn unique_dir(dir: &Path, base: &str) -> PathBuf {
+    let mut out = dir.join(base);
+    let mut n = 2;
+    while out.exists() {
+        out = dir.join(format!("{base} {n}"));
+        n += 1;
+    }
+    out
 }
 
 /// `dir/base.ext`, or `dir/base 2.ext` … if that's taken (or is the input).
@@ -1640,6 +1745,8 @@ fn passes_after(
     match output {
         Output::Webp => one(None, s(&["-c:v", "libwebp", "-quality", "82"])),
         Output::Join => Vec::new(),
+        // Made as a WAV first, then split (job::make).
+        Output::Stems(_) => Vec::new(),
         Output::Sound(f) => {
             let (graph, mut args) = wire(tl, None, Some(voice));
             if graph.is_none() {
@@ -1765,6 +1872,16 @@ mod tests {
     fn old_verbs_are_recipes() {
         assert_eq!(Recipe::parse("shrink").unwrap().output, Some(Output::Good));
         assert_eq!(Recipe::parse("wav").unwrap().output, Some(Output::Sound(SoundFormat::Wav)));
+        for split in Split::ALL {
+            let r = Recipe::parse(split.id()).unwrap();
+            assert_eq!(r.output, Some(Output::Stems(split)));
+            assert_eq!(r.id(), split.id());
+        }
+        assert_eq!(Split::Vocals.next(), Split::Four);
+        assert_eq!(Split::Four.prev(), Split::Vocals);
+        assert!(Action::Captions.conflict(Some(Output::Stems(Split::Four))).is_some());
+        assert!(Action::Stabilise.conflict(Some(Output::Stems(Split::Four))).is_some());
+        assert!(Action::Normalise.conflict(Some(Output::Stems(Split::Four))).is_none());
         let r = Recipe::parse("whatsapp+tighten+captions+srt").unwrap();
         assert_eq!(r.output, Some(Output::WhatsApp));
         assert!(r.actions.contains(&Action::Tighten) && r.actions.contains(&Action::Captions));

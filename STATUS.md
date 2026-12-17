@@ -1,7 +1,7 @@
 # Medipulator: project status
 
 
-*Last updated: 13 December 2026: 0.2.2 released; README rewritten with new screenshots*
+*Last updated: 17 December 2026: Stems on branch `stems`, tried in the app by the user, with a gallery of the songs sent to a place; not yet released. A Windows fix for flashing console windows pushed to main*
 
 A gentle front end to ffmpeg, in Rust + GPUI. The soap bubble is copied from Dictate (`src/bubble.rs`) and allowed to drift; it gained a glowing progress liquid (`Params::fill`) and a picture seen through it like a lens (`Params::inside`).
 
@@ -16,7 +16,7 @@ A gentle front end to ffmpeg, in Rust + GPUI. The soap bubble is copied from Dic
 - Copies on 0.1.0 need reinstalling by hand once.
 
 **The app now:**
-- **As** (what it becomes): Good and small, WhatsApp, Email, Discord, Instagram, YouTube, Archive, MP4 (as is), Just the sound (MP3, WAV, FLAC), Join, Web loop, WebP. **Also** adds side files: .srt, .txt, .mp3.
+- **As** (what it becomes): Good and small, WhatsApp, Email, Discord, Instagram, YouTube, Archive, MP4 (as is), Just the sound (MP3, WAV, FLAC), Stems (branch `stems`: 4 parts, 4 · finest, 6 parts, voice + band), Join, Web loop, WebP. **Also** adds side files: .srt, .txt, .mp3.
 - **With, for sound:**
   - Normalise, Level voices, Clean up, Remove hum, Repair clipping (offered only when a file really clipped), De-ess, Both ears (offered only for one-sided files), EQ.
   - All heard live while playing.
@@ -32,7 +32,7 @@ A gentle front end to ffmpeg, in Rust + GPUI. The soap bubble is copied from Dic
   - Colour work is drawn on the player's decoding thread.
   - Exports apply effects after the shrink: 5.6× faster on 4K.
   - The graphics card (NVENC, CUDA) decodes and encodes.
-- **Send to:** FTP, FTPS, WebDAV and AllinGallery, with links copied.
+- **Send to:** FTP, FTPS, WebDAV and AllinGallery, with links copied. Stems folders go up as a page (branch `stems`).
 
 **Seen live by the user:** everything up to 0.2.1:
 - the as/with screen, the sound and picture actions, the EQ and meter;
@@ -40,7 +40,10 @@ A gentle front end to ffmpeg, in Rust + GPUI. The soap bubble is copied from Dic
 - the update chip;
 - the per-file columns.
 
-**Not yet confirmed:** 0.2.2's green caught marks, De-ess and Repair clipping on screen, and seeking while playing.
+**Not yet confirmed:**
+- 0.2.2's green caught marks, De-ess and Repair clipping on screen, and seeking while playing.
+- Stems in the app itself (see "Stems" below).
+- The Windows console-window fix (df463bf) on a real PC.
 
 **Making a release:**
 1. Bump `version` in Cargo.toml and commit.
@@ -64,6 +67,7 @@ A gentle front end to ffmpeg, in Rust + GPUI. The soap bubble is copied from Dic
 - **Windows:** a "Send to" menu entry.
 - **Speech:** other languages, speaker labels, a soft subtitle track.
 - **Places:** SFTP.
+- **Stems:** a mixer inside the app; Demucs run natively (ONNX through `ort`, no Python); an index page listing every song in a place's stems folder.
 
 ## Agreed order (11 Dec)
 
@@ -343,6 +347,99 @@ The user's brief: the old columns mixed outputs, content changes and side files,
 9. Window sizes: at the default size, the "also" row sits just above the filmstrip. On a smaller screen the columns may now reach the filmstrip: tell me if they collide.
 
 **Not done / to decide:** README still describes "For… / Into…" (wait until the screen is settled, then new screenshots). The "more" droplet opens downwards and could cover the filmstrip if a column ever has many items (phase 2/3 will add ~11 actions). The bubble's grow/shrink doesn't apply in the compare/card view.
+
+## Stems (17 Dec, branch `stems`, NOT yet seen in the app)
+
+It began as a test by hand: `Giselle Band Showreel/Sequence 01.mp3` split with Demucs through `uvx`, and a hand-made player page put up at https://ponyartgarden.com/Stem/. The user liked it and asked for it in Medipulator. Of the two ways offered, they chose A: Demucs through uv and Python. B, native ONNX through `ort`, stays an idea.
+
+**In the studio:**
+- `Output::Stems(Split)` in `recipe.rs`: one "as" pill, **Stems**, after Just the sound.
+- Its chip cycles `Split` (click or scroll), like the sound format: **4 parts** (`htdemucs`), **4 · finest** (`htdemucs_ft`, a bag of 4), **6 parts** (`htdemucs_6s`, adds guitar and piano), **voice + band** (`--two-stems vocals`).
+- Recipe ids: `stems`, `stems-finest`, `stems-6`, `stems-vocals`.
+- It fits anything with sound that isn't a picture.
+- Conflicts: Captions and the picture actions ("stems have no picture"), and the .mp3 side file.
+- The size guess is the MP3s plus the WAVs.
+- The hover hint says when the first use will set Demucs up, and how big that is.
+
+**The job** (`job::stems`):
+1. Encodes the sound as changed (trim, sound chain, fade) to a WAV, in a hidden `.Song (stems).part` folder.
+2. `stems::ensure`: sets Demucs up if needed.
+3. Splits it (85% of the bar).
+4. Makes the page: MP3s at 192k with ffmpeg, `stems.json`, and `index.html` from `src/stems_player.html`.
+5. Renames the folder into place as `Song (stems)` (`Song (stems) 2`… if taken).
+- The job row shows notes as it goes (`Update::Note`): "setting up Demucs…", "splitting · 4 parts…", "making the page…".
+
+**Demucs** (`src/stems.rs`):
+- It lives in `~/.local/share/medipulator/demucs/` (`data_dir()`). `env/` is a Python 3.12 venv with `demucs==4.1.0` and numpy (4.1.0 forgets to require it). `env/medipulator-ready` records the build (`backend=cpu` or the CUDA one).
+- uv is the first one that works from Medipulator's own copy or the PATH (`uv cache dir` must succeed: `~/.local/bin/uv` 0.10 chokes on Fedora's `/etc/uv/uv.toml`), otherwise downloaded from uv's GitHub release.
+- uv runs with its own Python (`UV_PYTHON_DOWNLOADS=automatic`, `only-managed`; Fedora's system Python is 3.15, too new for PyTorch) and `UV_HTTP_TIMEOUT=120`.
+- The order of attempts: what's already in uv's cache first (`--offline`), then online. With an NVIDIA card it tries the card build (`--torch-backend auto`, about 3 GB) before the processor one (`cpu`, about 600 MB). If only the processor build came, the job row says so.
+- Splitting runs `python -m demucs` at low priority, reading tqdm's percentages (several bars for a bag of models). Model weights download on first use of each split.
+- If the card runs out of memory (4 GB here), it splits again on the processor.
+- Stop kills Demucs and removes the part folder.
+- Hidden command: `medipulator stems-setup [card|processor]` builds (or rebuilds) the environment from a terminal.
+
+**The page** (`src/stems_player.html`, filled in by `stems::page`):
+- Web Audio: every track starts on the same clock, so they stay sample-locked.
+- Per track: on/off, solo, a gain slider (−30 to +12 dB, double-click resets), and a waveform.
+- An Original ↔ Stems switch, click to seek, loop, and keys (Space plays and pauses, 1–9 switch parts).
+- Colours per part; no server code. It works opened straight from disk or from any web server.
+
+**Sending** (`dest::send_stems`):
+- A stems folder (one with `stems.json` and `index.html`) goes to `{folder}/{song-name}/`, e.g. `Stem/sequence-01/`: the MP3s, then `stems.json`, then `index.html` last. The WAVs aren't sent.
+- On WebDAV, `MKCOL` makes the folders. On FTP, `--ftp-create-dirs` does.
+- A folder of that name holding anything else is refused. Into a stems folder its files are written over, so sending again updates it. AllinGallery refuses stems.
+- The link copied is `{web link}/{song-name}/`.
+
+**Tried (from the command line, on Linux, on the processor):**
+- `medipulator do stems` on Sequence 01 took 33 s. `stems-vocals` also worked.
+- The page, served from a local WebDAV test (Apache), was driven in headless Chrome: play, mute, −6 dB, solo, A/B, seek, and stop at the end. No console errors.
+- Sending: to the local WebDAV, then again (updated), a foreign folder refused and left alone, a plain folder refused.
+- Tests: 24 pass (split ids, cycling, conflicts, tqdm parsing, web names).
+
+**Not tried:**
+- The studio itself: the pill, the chip, the notes in the job row.
+- The card build: the network ran at about 1.6 kB/s that day. The env here was built from uv's cache as the processor build. `medipulator stems-setup card` switches it.
+- 4 · finest and 6 parts (their models need downloading).
+- FTP to the real server. Stopping mid-split. Mac and Windows.
+
+**For the user's server:** an FTP place for `147.79.96.170`, user `u415970085.ponyartgarden.com`, folder `public_html/Stem`, web link `https://ponyartgarden.com/Stem`. The hand-made page at `/Stem/` itself is left as it is.
+
+## Stems, after the user's first go (17 Dec evening, branch `stems`)
+
+The user tried Stems in the app and it worked. Two things came of it:
+
+**Sending what's already made** (`Studio::already_made`, used by `send_now`; for every output, not just stems):
+- They chose Stems, made it, then clicked their place "Pony Stem", and the whole split ran again.
+- Now a place click first looks in the job list for a finished job from the same file with exactly the same recipe (cut included) whose result is still on disk, and sends that.
+- The place hint says "the Stems already made" when that will happen.
+- Only this session's jobs count: the job list isn't kept between runs.
+
+**A gallery for a place's stems** (`dest::refresh_gallery`, `src/stems_gallery.html`):
+- After each stems upload, Medipulator rewrites `stems-index.json` at the top of the place's folder from what's there: every folder with a `stems.json`.
+- It writes the gallery `index.html` beside it only if there's none, or the one there carries its mark (`<meta name="generator" content="medipulator-stems-gallery">`). Anyone else's page is never written over.
+- If the folder can't be listed (Apache WebDAV with `DirectoryIndex` answers PROPFIND with a 405), it takes the old list plus the song just sent, and only rewrites a page it has read and seen is ours. This was found in testing: the first version took a failed listing as an empty folder and wrote over a foreign page.
+- The gallery: cards with title, split, length, date, a waveform in the parts' colours, part chips, and ▶ for the original. Click the waveform to jump. It has search (`/`), Newest and A–Z, and works on a phone.
+- Songs from before this have no `peaks`: the page works them out from `original.mp3` when the card comes into view.
+- `stems.json` gained `seconds` and `peaks` (160 RMS steps, 0–100, from the sound that was split).
+- The song page shows "← all songs" when `../stems-index.json` is there.
+- New hidden commands: `send-to PLACE PATH`, `stems-gallery PLACE`.
+
+**Web names:**
+- "Song (stems) 2" now goes to the same folder as "Song (stems)", so sending again updates it.
+- Other splits get their own folder: `-4-finest`, `-6-parts`, `-voice-band`.
+- The user's `my-funny-valentine-2` on the server came from the old naming. Sending that song again now goes to `my-funny-valentine`.
+
+**Live at https://ponyartgarden.com/Stem/:**
+- The hand-made Sequence 01 page that was the folder's index (identical to `Giselle Band Showreel/Stems/web-player/`, checked by md5) was removed over SSH.
+- Sequence 01 was split again and sent as `sequence-01`.
+- The gallery lists bjornallin2-6-4, my-funny-valentine-2 and sequence-01. It was driven in headless Chrome: play, search, sort, the back link. No console errors.
+
+Tests: 25 pass.
+
+## Fixed 17 Dec: console windows flashing on Windows (df463bf, on main)
+
+On a Windows PC, dozens of console windows cascaded open and shut while the app worked. Cause: `platform::tool_low` set `BELOW_NORMAL_PRIORITY_CLASS` with `creation_flags`, which replaces the flags, and so dropped the `CREATE_NO_WINDOW` that `quiet` had set. Every background ffmpeg (thumbnails, waveforms, analysis, playback) opened a console. Both flags are now set together. The join's rebuilt command (`job.rs`) is quieted too. Every other place that starts a program already was. GitHub's build passed. Not yet confirmed on a real PC.
 
 ## 0.2.2: Repair clipping, De-ess, caught peaks; seek keeps playing (13 Dec)
 

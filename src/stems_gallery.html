@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="generator" content="medipulator-stems-gallery">
+<title>Stems</title>
+<style>
+  :root { --bg: #111214; --panel: #1a1c1f; --line: #2a2d31; --text: #e8e6e3; --dim: #8a8d91; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; padding: 28px 18px 60px; }
+  header { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin-bottom: 20px; }
+  h1 { font-size: 24px; font-weight: 600; margin: 0; }
+  #count { color: var(--dim); font-size: 14px; }
+  .spacer { flex: 1; }
+  input[type=search] { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line);
+                       border-radius: 8px; padding: 7px 11px; width: 220px; outline: none; }
+  input[type=search]:focus { border-color: #4a4f55; }
+  .sort button { font: inherit; font-size: 13px; color: var(--dim); background: none; border: 1px solid transparent;
+                 border-radius: 7px; padding: 5px 9px; cursor: pointer; }
+  .sort button.on { color: var(--text); border-color: var(--line); background: var(--panel); }
+
+  #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden;
+          display: flex; flex-direction: column; transition: border-color .15s, transform .15s; }
+  .card:hover { border-color: #3a3f45; transform: translateY(-1px); }
+  .card a.open { color: inherit; text-decoration: none; display: block; padding: 14px 14px 10px; }
+  .title { font-weight: 600; font-size: 16px; margin: 0 0 3px; overflow-wrap: anywhere; }
+  .meta { color: var(--dim); font-size: 13px; }
+  .wave { position: relative; height: 64px; margin: 0 14px; cursor: pointer; }
+  .wave canvas { width: 100%; height: 100%; display: block; }
+  .parts { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 14px 14px; align-items: center; }
+  .part { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--dim);
+          border: 1px solid var(--line); border-radius: 999px; padding: 2px 9px 2px 7px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--c); }
+  .play { margin-left: auto; width: 32px; height: 32px; border-radius: 50%; border: none; cursor: pointer;
+          background: var(--text); color: var(--bg); font-size: 12px; flex: none; }
+  .play:hover { background: #fff; }
+  #empty { color: var(--dim); padding: 40px 0; text-align: center; }
+  .hint { color: var(--dim); font-size: 13px; margin-top: 22px; }
+  kbd { background: #26292d; border: 1px solid #383c41; border-radius: 4px; padding: 0 5px; font-size: 12px; }
+  @media (max-width: 640px) { input[type=search] { width: 100%; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Stems</h1>
+    <span id="count"></span>
+    <span class="spacer"></span>
+    <span class="sort"><button data-sort="new" class="on">Newest</button><button data-sort="az">A–Z</button></span>
+    <input type="search" id="q" placeholder="Find a song" aria-label="Find a song">
+  </header>
+  <div id="grid"></div>
+  <div id="empty" hidden>Loading…</div>
+  <p class="hint">Open a song to play its parts together. ▶ plays the original here. <kbd>/</kbd> finds a song.</p>
+</main>
+
+<script>
+// The songs come from stems-index.json, which Medipulator rewrites beside
+// this page every time it sends a song here.
+let songs = [], sort = 'new', current = null;
+const audio = new Audio();
+audio.preload = 'none';
+const $ = s => document.querySelector(s);
+
+const pretty = t => t.replace(/[_]+/g, ' ').replace(/\s+/g, ' ').trim();
+const clock = s => { s = Math.round(s || 0); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+const day = d => { const t = new Date(d + 'T12:00:00'); return isNaN(t) ? d : t.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }); };
+
+function draw(song) {
+  const c = song.canvas, dpr = window.devicePixelRatio || 1;
+  const w = c.clientWidth, h = c.clientHeight;
+  if (!w) return;
+  c.width = w * dpr; c.height = h * dpr;
+  const g = c.getContext('2d');
+  g.scale(dpr, dpr);
+  const peaks = song.peaks && song.peaks.length ? song.peaks : null;
+  const colors = song.parts.map(p => p.color);
+  const grad = g.createLinearGradient(0, 0, w, 0);
+  (colors.length ? colors : ['#c9c4bb']).forEach((col, i, a) => grad.addColorStop(a.length === 1 ? 0 : i / (a.length - 1), col));
+  const n = peaks ? peaks.length : 80, bw = w / n, played = song === current && audio.duration ? audio.currentTime / audio.duration : 0;
+  for (let i = 0; i < n; i++) {
+    const v = peaks ? Math.max(0.04, peaks[i] / 100) : 0.06;
+    const bh = v * (h - 4);
+    g.globalAlpha = i / n < played ? 1 : 0.45;
+    g.fillStyle = grad;
+    g.fillRect(i * bw + bw * 0.15, (h - bh) / 2, Math.max(1, bw * 0.7), bh);
+  }
+}
+
+// Songs sent before the index kept a picture of their sound: work it out
+// from the original once, when the card comes into view.
+const io = new IntersectionObserver(entries => entries.forEach(e => {
+  if (!e.isIntersecting) return;
+  io.unobserve(e.target);
+  const song = songs.find(s => s.card === e.target);
+  if (song && !(song.peaks && song.peaks.length)) measure(song);
+}));
+async function measure(song) {
+  try {
+    const buf = await (await fetch(encodeURIComponent(song.folder) + '/audio/original.mp3')).arrayBuffer();
+    const ac = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(1, 2, 44100);
+    const data = (await ac.decodeAudioData(buf)).getChannelData(0);
+    const n = 160, per = Math.ceil(data.length / n), rms = [];
+    for (let i = 0; i < n; i++) {
+      let sum = 0, k = 0;
+      for (let j = i * per; j < Math.min(data.length, (i + 1) * per); j += 8) { sum += data[j] * data[j]; k++; }
+      rms.push(Math.sqrt(sum / Math.max(1, k)));
+    }
+    const top = Math.max(...rms, 1e-6);
+    song.peaks = rms.map(v => Math.round(v / top * 100));
+    if (!song.seconds) { song.seconds = data.length / 44100; song.metaEl.textContent = metaText(song); }
+    draw(song);
+  } catch (_) { /* leave the quiet line */ }
+}
+
+function metaText(s) {
+  return [s.split, s.seconds ? clock(s.seconds) : '', s.made ? day(s.made) : ''].filter(Boolean).join(' · ');
+}
+
+function card(song) {
+  const el = document.createElement('div');
+  el.className = 'card';
+  const href = encodeURIComponent(song.folder) + '/';
+  el.innerHTML = '<a class="open"><div class="title"></div><div class="meta"></div></a>' +
+                 '<div class="wave" title="Play the original"><canvas></canvas></div>' +
+                 '<div class="parts"></div>';
+  el.querySelector('a').href = href;
+  el.querySelector('.title').textContent = pretty(song.title || song.folder);
+  song.metaEl = el.querySelector('.meta');
+  song.metaEl.textContent = metaText(song);
+  const parts = el.querySelector('.parts');
+  song.parts.forEach(p => {
+    const s = document.createElement('span');
+    s.className = 'part';
+    s.style.setProperty('--c', p.color);
+    s.innerHTML = '<span class="dot"></span>';
+    s.append(p.name);
+    parts.append(s);
+  });
+  const btn = document.createElement('button');
+  btn.className = 'play';
+  btn.setAttribute('aria-label', 'Play the original');
+  btn.textContent = '▶';
+  btn.onclick = () => toggle(song);
+  parts.append(btn);
+  song.btn = btn;
+  song.canvas = el.querySelector('canvas');
+  el.querySelector('.wave').onclick = e => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const f = (e.clientX - r.left) / r.width;
+    if (current !== song) toggle(song, f); else if (audio.duration) audio.currentTime = f * audio.duration;
+  };
+  song.card = el;
+  return el;
+}
+
+function toggle(song, at) {
+  if (current === song && at === undefined) {
+    if (audio.paused) audio.play(); else audio.pause();
+    return;
+  }
+  const was = current;
+  current = song;
+  if (was) { was.btn.textContent = '▶'; draw(was); }
+  audio.src = encodeURIComponent(song.folder) + '/audio/original.mp3';
+  audio.onloadedmetadata = () => { if (at !== undefined) audio.currentTime = at * audio.duration; };
+  audio.play();
+}
+audio.onplay = () => current && (current.btn.textContent = '❚❚');
+audio.onpause = audio.onended = () => current && (current.btn.textContent = '▶');
+(function tick() { if (current && !audio.paused) draw(current); requestAnimationFrame(tick); })();
+
+function show() {
+  const q = $('#q').value.trim().toLowerCase();
+  const list = songs
+    .filter(s => !q || (pretty(s.title || '') + ' ' + s.folder + ' ' + s.split).toLowerCase().includes(q))
+    .sort(sort === 'az'
+      ? (a, b) => pretty(a.title).localeCompare(pretty(b.title))
+      : (a, b) => (b.made || '').localeCompare(a.made || '') || pretty(a.title).localeCompare(pretty(b.title)));
+  const grid = $('#grid');
+  grid.replaceChildren(...list.map(s => s.card));
+  list.forEach(draw);
+  $('#empty').hidden = list.length > 0;
+  $('#empty').textContent = songs.length ? 'No song matches.' : 'No songs here yet.';
+  $('#count').textContent = songs.length === 1 ? '1 song' : songs.length + ' songs';
+}
+
+document.querySelectorAll('.sort button').forEach(b => b.onclick = () => {
+  sort = b.dataset.sort;
+  document.querySelectorAll('.sort button').forEach(x => x.classList.toggle('on', x === b));
+  show();
+});
+$('#q').oninput = show;
+document.addEventListener('keydown', e => {
+  if (e.key === '/' && document.activeElement !== $('#q')) { e.preventDefault(); $('#q').focus(); }
+  if (e.key === 'Escape') { $('#q').value = ''; show(); $('#q').blur(); }
+});
+window.addEventListener('resize', () => songs.forEach(draw));
+
+$('#empty').hidden = false;
+fetch('stems-index.json', { cache: 'no-cache' })
+  .then(r => r.ok ? r.json() : { songs: [] })
+  .catch(() => ({ songs: [] }))
+  .then(data => {
+    songs = (data.songs || []).map(s => ({ ...s, parts: s.parts || [] }));
+    songs.forEach(s => { card(s); io.observe(s.card); });
+    show();
+  });
+</script>
+</body>
+</html>

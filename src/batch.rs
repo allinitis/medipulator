@@ -25,6 +25,8 @@ pub struct Task {
     pub name: Option<String>,
     /// Where a sent file can be seen.
     pub link: Option<String>,
+    /// What it's doing, while that's more than its label (Update::Note).
+    pub note: Option<String>,
     stop: Option<Arc<AtomicBool>>,
 }
 
@@ -59,7 +61,7 @@ impl Batch {
         if self.idle() {
             self.run_start = self.tasks.len();
         }
-        self.tasks.push(Task { input, action, state: State::Waiting, name, link: None, stop: None });
+        self.tasks.push(Task { input, action, state: State::Waiting, name, link: None, note: None, stop: None });
         self.pump(cx);
         cx.notify();
     }
@@ -138,7 +140,9 @@ impl Batch {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()));
                 task.link = Some(link);
             }
+            Update::Note(note) => task.note = Some(note),
             Update::Done(result) => {
+                task.note = None;
                 task.state = match result {
                     Ok(out) => State::Done(out),
                     Err(e) => State::Failed(e),

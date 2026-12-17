@@ -54,6 +54,9 @@ pub enum Update {
     Progress(Option<f32>),
     /// Where the sent file can be seen.
     Link(String),
+    /// What it's doing, when that's more than its label says (setting up
+    /// Demucs the first time).
+    Note(String),
     Done(Result<PathBuf, String>),
 }
 
@@ -488,7 +491,11 @@ fn make(input: &Path, recipe: &Recipe, name: Option<&str>, tx: &async_channel::S
 
     let result = (|| -> Result<Option<PathBuf>> {
         let mut main = None;
-        if let Some(out) = output {
+        if let Some(Output::Stems(split)) = output {
+            let path = recipe.output_path(&m, name).expect("an output");
+            stems(&m, split, &trim, &prep, secs, &path, tx, |f| progress(listen + (main_end - listen) * f))?;
+            main = Some(path);
+        } else if let Some(out) = output {
             let path = recipe.output_path(&m, name).expect("an output");
             // Written under a temporary name, so a half-made file never looks finished.
             let part = part_path(&path);
@@ -622,8 +629,12 @@ fn send(input: &Path, s: &Sending, tx: &async_channel::Sender<Update>) -> Result
             let (inner, rx) = async_channel::unbounded();
             let made = std::thread::scope(|scope| {
                 let forward = scope.spawn(|| {
-                    while let Ok(Update::Progress(Some(p))) = rx.recv_blocking() {
-                        tx.send_blocking(Update::Progress(Some(0.6 * p))).ok();
+                    while let Ok(u) = rx.recv_blocking() {
+                        match u {
+                            Update::Progress(p) => tx.send_blocking(Update::Progress(p.map(|p| 0.6 * p))).ok(),
+                            Update::Note(n) => tx.send_blocking(Update::Note(n)).ok(),
+                            _ => None,
+                        };
                     }
                 });
                 let made = make(input, recipe, None, &inner);
@@ -728,6 +739,7 @@ fn join(parts: &[(PathBuf, Trim)], tx: &async_channel::Sender<Update>) -> Result
     let mut result = Ok(());
     for encoder in encoders {
         let mut cmd = Command::new(base.get_program());
+        crate::platform::quiet(&mut cmd);
         cmd.args(base.get_args());
         if video {
             cmd.args(["-map", "[v]", "-map", "[a]"]).args(&encoder);
@@ -756,6 +768,55 @@ fn join(parts: &[(PathBuf, Trim)], tx: &async_channel::Sender<Update>) -> Result
             Err(e)
         }
     }
+}
+
+/// Stems: the edited sound as a WAV, split by Demucs (set up first, the
+/// first time), then the page's MP3s and the page, in a folder at `path`.
+/// Made under a hidden name and moved into place when complete.
+#[allow(clippy::too_many_arguments)]
+fn stems(
+    m: &Media,
+    split: recipe::Split,
+    trim: &Trim,
+    prep: &Prepared,
+    secs: f64,
+    path: &Path,
+    tx: &async_channel::Sender<Update>,
+    mut progress: impl FnMut(f32),
+) -> Result<()> {
+    let note = |s: String| {
+        tx.send_blocking(Update::Note(s)).ok();
+    };
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let part = path.with_file_name(format!(".{name}.part"));
+    std::fs::remove_dir_all(&part).ok();
+    std::fs::create_dir_all(&part)?;
+    let result = (|| -> Result<()> {
+        // Shares of the bar: the sound 5%, the split 85%, the MP3s 10%.
+        let whole = part.join("whole.wav");
+        let sound = Prepared { timeline: prep.timeline.clone(), sound: prep.sound.clone(), fade: prep.fade, ..Default::default() };
+        encode(m, Output::Sound(recipe::SoundFormat::Wav), trim, &sound, secs, &whole, |f| progress(0.05 * f))?;
+        if stopped() {
+            bail!(STOPPED);
+        }
+        let python = crate::stems::ensure(note, |p| {
+            tx.send_blocking(Update::Progress(p.map(|f| 0.05 * f))).ok();
+        })?;
+        let on = if crate::stems::processor_only() { " (on the processor: the card's version couldn't be downloaded)" } else { "" };
+        note(format!("splitting · {}{on}", split.label()));
+        crate::stems::split(&python, &whole, split, &part, note, |f| progress(0.05 + 0.85 * f))?;
+        note("making the page".into());
+        let title = m.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        crate::stems::page(&part, &title, &whole, split, |f| progress(0.9 + 0.1 * f))?;
+        std::fs::remove_file(&whole).ok();
+        Ok(())
+    })();
+    if let Err(e) = result {
+        std::fs::remove_dir_all(&part).ok();
+        return Err(e);
+    }
+    std::fs::rename(&part, path).context("moving the stems into place")?;
+    Ok(())
 }
 
 fn part_path(out: &Path) -> PathBuf {

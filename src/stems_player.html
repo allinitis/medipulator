@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{{TITLE}} · stems</title>
+<style>
+  :root {
+    --bg: #111214; --panel: #1a1c1f; --line: #2a2d31; --text: #e8e6e3; --dim: #8a8d91;
+    --orig: #c9c4bb; --vocals: #e8a33d; --drums: #d9534f; --bass: #5b8def; --other: #4fb286;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 28px 18px 60px; }
+  #back { display: inline-block; color: var(--dim); text-decoration: none; font-size: 14px; margin-bottom: 10px; }
+  #back:hover { color: var(--text); }
+  #back[hidden] { display: none; }
+  h1 { font-size: 22px; font-weight: 600; margin: 0 0 4px; }
+  .sub { color: var(--dim); margin: 0 0 22px; font-size: 14px; }
+
+  .transport { display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+               background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+               padding: 12px 14px; margin-bottom: 14px; position: sticky; top: 8px; z-index: 5; }
+  button { font: inherit; color: var(--text); background: #26292d; border: 1px solid #383c41;
+           border-radius: 7px; padding: 7px 12px; cursor: pointer; }
+  button:hover { background: #2f3337; }
+  button:disabled { opacity: .4; cursor: default; }
+  #play { width: 44px; height: 44px; border-radius: 50%; padding: 0; font-size: 17px;
+          background: var(--text); color: var(--bg); border: none; }
+  #play:hover { background: #fff; }
+  .time { font-variant-numeric: tabular-nums; color: var(--dim); min-width: 110px; }
+  .spacer { flex: 1; }
+  .ab button.on { background: var(--text); color: var(--bg); border-color: var(--text); }
+  label.chk { color: var(--dim); display: flex; gap: 6px; align-items: center; cursor: pointer; }
+
+  .track { display: grid; grid-template-columns: 210px 1fr; gap: 0; background: var(--panel);
+           border: 1px solid var(--line); border-radius: 10px; margin-bottom: 8px; overflow: hidden; }
+  .track.original { margin-bottom: 22px; }
+  .ctrl { padding: 10px 12px; display: flex; flex-direction: column; gap: 8px;
+          border-right: 1px solid var(--line); border-left: 4px solid var(--c); }
+  .row { display: flex; align-items: center; gap: 6px; }
+  .name { font-weight: 600; flex: 1; }
+  .ctrl button { padding: 3px 9px; font-size: 13px; }
+  .mute.on { background: var(--c); color: #111; border-color: var(--c); }
+  .solo.on { background: #e8e6e3; color: #111; border-color: #e8e6e3; }
+  input[type=range] { flex: 1; accent-color: var(--c); min-width: 0; }
+  .db { font-size: 12px; color: var(--dim); width: 52px; text-align: right; font-variant-numeric: tabular-nums; }
+  .wave { position: relative; height: 84px; cursor: pointer; }
+  .wave canvas { width: 100%; height: 100%; display: block; }
+  .track.off .wave canvas { opacity: .28; }
+  .head { position: absolute; top: 0; bottom: 0; width: 2px; background: #fff; pointer-events: none; left: 0; }
+  .section { color: var(--dim); font-size: 12px; text-transform: uppercase; letter-spacing: .08em; margin: 0 0 8px 2px; }
+
+  #loading { color: var(--dim); padding: 30px 0; text-align: center; }
+  .hint { color: var(--dim); font-size: 13px; margin-top: 18px; }
+  kbd { background: #26292d; border: 1px solid #383c41; border-radius: 4px; padding: 0 5px; font-size: 12px; }
+
+  @media (max-width: 640px) {
+    .track { grid-template-columns: 1fr; }
+    .ctrl { border-right: none; border-bottom: 1px solid var(--line); }
+    .wave { height: 60px; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <a id="back" href="../" hidden>← all songs</a>
+  <h1>{{TITLE}}</h1>
+  <p class="sub" id="sub">Split into stems. All tracks play in sync. Switch parts on and off or change their level while it plays.</p>
+
+  <div class="transport">
+    <button id="play" disabled aria-label="Play">▶</button>
+    <button id="stop" disabled>⏮</button>
+    <span class="time" id="time">0:00.0 / 0:00.0</span>
+    <span class="spacer"></span>
+    <span class="ab">
+      <button id="abOrig" disabled>Original</button>
+      <button id="abStems" class="on" disabled>Stems</button>
+    </span>
+    <button id="reset" disabled>Reset levels</button>
+    <label class="chk"><input type="checkbox" id="loop"> Loop</label>
+  </div>
+
+  <div id="loading">Loading audio…</div>
+  <div id="tracks"></div>
+
+  <p class="hint"><kbd>Space</kbd> play or pause · <kbd>1</kbd>–<kbd id="lastKey">5</kbd> switch a track on or off · click a waveform to jump.
+    Original and stems together play the song twice as loud, so only one of them is on at the start.</p>
+</main>
+
+<script>
+// Written in by Medipulator when the folder is made (also in stems.json).
+const STEMS = /*STEMS*/null;
+const TRACKS = STEMS.tracks.map(t => ({ ...t }));
+document.getElementById('sub').textContent =
+  'Split into stems (' + STEMS.split + ', Demucs ' + STEMS.model + ') on ' + STEMS.made +
+  '. All tracks play in sync. Switch parts on and off or change their level while it plays.';
+document.getElementById('lastKey').textContent = String(TRACKS.length);
+// Sent to a place with other songs: a way back to the list of them.
+fetch('../stems-index.json', { method: 'HEAD', cache: 'no-cache' })
+  .then(r => { if (r.ok) document.getElementById('back').hidden = false; })
+  .catch(() => {});
+
+const ctx = new (window.AudioContext || window.webkitAudioContext)();
+const master = ctx.createGain();
+master.connect(ctx.destination);
+
+let duration = 0, playing = false, startedAt = 0, offset = 0, sources = [];
+const $ = s => document.querySelector(s);
+
+// ---- per-track state ----
+TRACKS.forEach(t => {
+  t.muted = t.id === 'original';  // stems on, original off
+  t.solo = false;
+  t.db = 0;
+  t.gain = ctx.createGain();
+  t.gain.connect(master);
+});
+
+function effectiveGain(t) {
+  const anySolo = TRACKS.some(x => x.solo);
+  const audible = anySolo ? t.solo : !t.muted;
+  return audible ? Math.pow(10, t.db / 20) : 0;
+}
+function applyGains() {
+  const now = ctx.currentTime;
+  TRACKS.forEach(t => {
+    t.gain.gain.cancelScheduledValues(now);
+    t.gain.gain.setTargetAtTime(effectiveGain(t), now, 0.015);  // short ramp, no clicks
+    t.el.classList.toggle('off', effectiveGain(t) === 0);
+    t.muteBtn.classList.toggle('on', !t.muted);
+    t.muteBtn.textContent = t.muted ? 'Off' : 'On';
+    t.soloBtn.classList.toggle('on', t.solo);
+  });
+  const origOnly = !TRACKS[0].muted && TRACKS.slice(1).every(t => t.muted);
+  const stemsOnly = TRACKS[0].muted && TRACKS.slice(1).every(t => !t.muted);
+  $('#abOrig').classList.toggle('on', origOnly);
+  $('#abStems').classList.toggle('on', stemsOnly);
+}
+
+// ---- UI ----
+function buildUI() {
+  const wrap = $('#tracks');
+  TRACKS.forEach((t, i) => {
+    if (i === 1) {
+      const h = document.createElement('div');
+      h.className = 'section'; h.textContent = 'Stems';
+      wrap.appendChild(h);
+    }
+    const el = document.createElement('div');
+    el.className = 'track' + (i === 0 ? ' original' : '');
+    el.style.setProperty('--c', t.color);
+    el.innerHTML = `
+      <div class="ctrl">
+        <div class="row"><span class="name">${t.name}</span>
+          <button class="mute" title="On/off (${i + 1})"></button>
+          <button class="solo" title="Solo">S</button></div>
+        <div class="row"><input type="range" min="-30" max="12" step="0.5" value="0" aria-label="${t.name} level">
+          <span class="db">0.0 dB</span></div>
+      </div>
+      <div class="wave"><canvas></canvas><div class="head"></div></div>`;
+    wrap.appendChild(el);
+    t.el = el;
+    t.muteBtn = el.querySelector('.mute');
+    t.soloBtn = el.querySelector('.solo');
+    t.muteBtn.textContent = t.muted ? 'Off' : 'On';
+    t.muteBtn.classList.toggle('on', !t.muted);
+    t.canvas = el.querySelector('canvas');
+    t.head = el.querySelector('.head');
+    const range = el.querySelector('input'), dbLabel = el.querySelector('.db');
+    const showDb = () => dbLabel.textContent = (t.db <= -30 ? '−∞' : (t.db > 0 ? '+' : '') + t.db.toFixed(1)) + ' dB';
+    t.setDb = v => { t.db = v; range.value = v; showDb(); };
+    range.addEventListener('input', () => {
+      t.db = parseFloat(range.value);
+      if (t.db <= -30) t.db = -200;  // bottom of the slider = silent
+      showDb(); applyGains();
+    });
+    range.addEventListener('dblclick', () => { t.setDb(0); applyGains(); });
+    t.muteBtn.onclick = () => { t.muted = !t.muted; applyGains(); };
+    t.soloBtn.onclick = () => { t.solo = !t.solo; applyGains(); };
+    el.querySelector('.wave').addEventListener('click', e => {
+      const r = e.currentTarget.getBoundingClientRect();
+      seek(((e.clientX - r.left) / r.width) * duration);
+    });
+  });
+}
+
+function drawWave(t) {
+  const c = t.canvas, dpr = window.devicePixelRatio || 1;
+  const w = c.clientWidth, h = c.clientHeight;
+  if (!w) return;
+  c.width = w * dpr; c.height = h * dpr;
+  const g = c.getContext('2d');
+  g.scale(dpr, dpr);
+  g.fillStyle = t.color;
+  const L = t.buffer.getChannelData(0);
+  const R = t.buffer.numberOfChannels > 1 ? t.buffer.getChannelData(1) : L;
+  const step = Math.max(1, Math.floor(L.length / w));
+  // Scale all waveforms the same way so their sizes compare honestly
+  const scale = (h / 2) * 0.95 / (window.__peak || 1);
+  for (let x = 0; x < w; x++) {
+    let mx = 0;
+    const s = x * step, e = Math.min(L.length, s + step);
+    for (let j = s; j < e; j += 4) { const v = Math.abs(L[j] + R[j]) / 2; if (v > mx) mx = v; }
+    const y = Math.max(0.5, mx * scale);
+    g.fillRect(x, h / 2 - y, 1, y * 2);
+  }
+}
+function computePeak() {
+  let p = 0;
+  TRACKS.forEach(t => {
+    const L = t.buffer.getChannelData(0);
+    for (let j = 0; j < L.length; j += 64) { const v = Math.abs(L[j]); if (v > p) p = v; }
+  });
+  window.__peak = p || 1;
+}
+
+// ---- transport ----
+function now() { return playing ? offset + (ctx.currentTime - startedAt) : offset; }
+
+function startSources(at) {
+  const when = ctx.currentTime + 0.05;  // tiny lead so every source starts on the same sample
+  sources = TRACKS.map(t => {
+    const s = ctx.createBufferSource();
+    s.buffer = t.buffer;
+    s.connect(t.gain);
+    s.start(when, at);
+    return s;
+  });
+  startedAt = when; offset = at;
+}
+function stopSources() {
+  sources.forEach(s => { try { s.stop(); } catch (e) {} s.disconnect(); });
+  sources = [];
+}
+async function play() {
+  if (ctx.state !== 'running') await ctx.resume();
+  if (offset >= duration) offset = 0;
+  startSources(offset);
+  playing = true;
+  $('#play').textContent = '❚❚'; $('#play').setAttribute('aria-label', 'Pause');
+}
+function pause() {
+  offset = Math.min(now(), duration);
+  stopSources();
+  playing = false;
+  $('#play').textContent = '▶'; $('#play').setAttribute('aria-label', 'Play');
+}
+function seek(t) {
+  t = Math.max(0, Math.min(duration, t));
+  if (playing) { stopSources(); startSources(t); } else { offset = t; }
+}
+
+function fmt(s) { const m = Math.floor(s / 60); return m + ':' + (s % 60).toFixed(1).padStart(4, '0'); }
+function tick() {
+  let t = now();
+  if (playing && t >= duration) {
+    if ($('#loop').checked) { seek(0); t = 0; } else { pause(); offset = duration; t = duration; }
+  }
+  const pct = duration ? (t / duration) * 100 : 0;
+  TRACKS.forEach(tr => tr.head.style.left = pct + '%');
+  $('#time').textContent = fmt(t) + ' / ' + fmt(duration);
+  requestAnimationFrame(tick);
+}
+
+// ---- load ----
+async function load() {
+  buildUI();
+  try {
+    await Promise.all(TRACKS.map(async t => {
+      const r = await fetch(t.file);
+      if (!r.ok) throw new Error(t.file + ': ' + r.status);
+      t.buffer = await ctx.decodeAudioData(await r.arrayBuffer());
+    }));
+  } catch (e) {
+    $('#loading').textContent = 'Could not load the audio (' + e.message + ').';
+    return;
+  }
+  duration = Math.min(...TRACKS.map(t => t.buffer.duration));
+  $('#loading').remove();
+  computePeak();
+  TRACKS.forEach(drawWave);
+  applyGains();
+  document.querySelectorAll('.transport button').forEach(b => b.disabled = false);
+  requestAnimationFrame(tick);
+}
+
+$('#play').onclick = () => playing ? pause() : play();
+$('#stop').onclick = () => seek(0);
+$('#abOrig').onclick = () => { TRACKS.forEach((t, i) => { t.muted = i !== 0; t.solo = false; }); applyGains(); };
+$('#abStems').onclick = () => { TRACKS.forEach((t, i) => { t.muted = i === 0; t.solo = false; }); applyGains(); };
+$('#reset').onclick = () => { TRACKS.forEach(t => { t.setDb(0); t.solo = false; }); applyGains(); };
+document.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' && e.target.type !== 'checkbox' && e.key !== ' ') return;
+  if (e.key === ' ') { e.preventDefault(); if (duration) playing ? pause() : play(); }
+  const n = parseInt(e.key, 10);
+  if (n >= 1 && n <= TRACKS.length && duration) { TRACKS[n - 1].muted = !TRACKS[n - 1].muted; applyGains(); }
+});
+document.addEventListener('click', e => { if (e.target.closest('button')) e.target.closest('button').blur(); });
+let rt;
+window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(() => duration && TRACKS.forEach(drawWave), 150); });
+
+load();
+</script>
+</body>
+</html>

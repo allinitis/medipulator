@@ -28,7 +28,7 @@ use crate::media::{self, Kind, Media};
 use crate::paint::{self, Look, ease};
 use crate::player::{self, Player, Proxy};
 use crate::wave::Envelope;
-use crate::recipe::{self, Action, Extra, Output, Recipe, SoundFormat};
+use crate::recipe::{self, Action, Extra, Output, Recipe, SoundFormat, Split};
 use crate::spring::{self, FOLD, GENTLE, SNAPPY, Spring, Spring2, WOBBLY};
 use crate::sound::{self, EQ_FREQS, EQ_RANGE};
 use crate::verbs::Trim;
@@ -139,7 +139,7 @@ impl Recent {
         };
         if let Some(o) = r.output {
             // The slot, not the format: "mp3" and "wav" are the same droplet.
-            bump(&mut self.outputs, if matches!(o, Output::Sound(_)) { "sound" } else { o.id() });
+            bump(&mut self.outputs, slot_id(o));
         }
         for a in &r.actions {
             bump(&mut self.actions, a.id());
@@ -413,6 +413,8 @@ pub struct Studio {
     sat_caches: Vec<paint::Cache>,
     /// The last wheel step on "Just the sound" (one step per notch).
     wheel_at: Instant,
+    /// How Stems last split, kept while another output is chosen.
+    split: Split,
     bubble_hovered: bool,
     /// Where a press on the bubble began (a drag moves the window; a click
     /// acts).
@@ -540,6 +542,7 @@ impl Studio {
             sat_k: [0.0; 3],
             sat_caches: vec![Default::default(), Default::default(), Default::default()],
             wheel_at: Instant::now(),
+            split: Split::Four,
             bubble_hovered: false,
             press: None,
             press_shift: false,
@@ -992,16 +995,17 @@ impl Studio {
     /// Chooses what it becomes (again: start).
     fn select(&mut self, o: Output, cx: &mut Context<Self>) {
         let same = match (self.recipe.output, o) {
-            (Some(Output::Sound(_)), Output::Sound(_)) => true,
+            (Some(Output::Sound(_)), Output::Sound(_)) | (Some(Output::Stems(_)), Output::Stems(_)) => true,
             (a, b) => a == Some(b),
         };
         if same {
             self.start(cx);
             return;
         }
-        // The sound keeps the format last chosen for it.
+        // The sound keeps the format last chosen for it; stems their split.
         let o = match (o, self.recipe.output) {
             (Output::Sound(_), _) => Output::Sound(self.sound_format()),
+            (Output::Stems(_), _) => Output::Stems(self.split),
             _ => o,
         };
         self.recipe.output = Some(o);
@@ -1030,6 +1034,17 @@ impl Studio {
             f
         };
         self.recipe.output = Some(Output::Sound(f));
+        self.ensure_preview(self.recipe.key(), cx);
+        cx.notify();
+    }
+
+    /// Steps Stems' split (and chooses it).
+    fn cycle_split(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if matches!(self.recipe.output, Some(Output::Stems(_))) {
+            self.split = if forward { self.split.next() } else { self.split.prev() };
+        }
+        self.recipe.output = Some(Output::Stems(self.split));
+        self.naming = None;
         self.ensure_preview(self.recipe.key(), cx);
         cx.notify();
     }
@@ -3057,7 +3072,11 @@ impl Studio {
     fn shown_outputs(&self) -> (Vec<Output>, bool, usize) {
         let all: Vec<Output> = recipe::OUTPUTS
             .into_iter()
-            .map(|o| if matches!(o, Output::Sound(_)) { Output::Sound(self.sound_format()) } else { o })
+            .map(|o| match o {
+                Output::Sound(_) => Output::Sound(self.sound_format()),
+                Output::Stems(_) => Output::Stems(self.split),
+                o => o,
+            })
             .filter(|&o| self.output_applies(o))
             .filter(|&o| {
                 o == Output::Join
@@ -3066,11 +3085,11 @@ impl Studio {
             })
             .collect();
         // The usual favourites, when nothing's been used lately.
-        const USUAL: [&str; 12] =
-            ["join", "good", "whatsapp", "sound", "mp4", "email", "youtube", "discord", "instagram", "archive", "loop", "webp"];
+        const USUAL: [&str; 13] =
+            ["join", "good", "whatsapp", "sound", "mp4", "email", "stems", "youtube", "discord", "instagram", "archive", "loop", "webp"];
         let chosen = self.recipe.output.map(Output::slot);
         let (shown, more) = Self::pick(&all, self.more[0], self.column_room(), |o| {
-            let id = if matches!(o, Output::Sound(_)) { "sound" } else { o.id() };
+            let id = slot_id(o);
             (
                 Some(o.slot()) == chosen,
                 Recent::rank(&self.recent.outputs, id).unwrap_or(99),
@@ -3281,10 +3300,15 @@ impl Studio {
             let dim = if busy && !hovered && !on { 0.75 } else { 1.0 } * if pointless { 0.45 } else { 1.0 };
             let count = self.fitting(o);
             let mut right = div().flex().items_center().gap_2();
-            if let Output::Sound(f) = o {
+            let chip = match o {
+                Output::Sound(f) => Some(("sound-format", f.label())),
+                Output::Stems(sp) => Some(("stems-split", sp.label())),
+                _ => None,
+            };
+            if let Some((chip_id, chip_label)) = chip {
                 right = right.child(
                     div()
-                        .id("sound-format")
+                        .id(chip_id)
                         .px(px(6.0))
                         .h(px(18.0))
                         .rounded(px(9.0))
@@ -3294,11 +3318,15 @@ impl Studio {
                         .text_color(if on { white(0.95) } else { white(0.6) })
                         .bg(if on { accent.opacity(0.28) } else { white(0.06) })
                         .hover(|s| s.bg(white(0.16)))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.cycle_sound(true, cx);
+                            if matches!(o, Output::Stems(_)) {
+                                this.cycle_split(true, cx);
+                            } else {
+                                this.cycle_sound(true, cx);
+                            }
                         }))
-                        .child(f.label()),
+                        .child(chip_label),
                 );
             }
             let figure = match self.guess(&candidate) {
@@ -3320,13 +3348,17 @@ impl Studio {
                 .on_click(cx.listener(move |this, _, _, cx| this.select(o, cx)))
                 .child(div().truncate().text_size(px(13.5)).text_color(white(0.92)).child(o.label()))
                 .child(right);
-            if matches!(o, Output::Sound(_)) {
-                // The wheel steps the format.
-                d = d.on_scroll_wheel(cx.listener(|this, ev: &gpui::ScrollWheelEvent, _, cx| {
+            if matches!(o, Output::Sound(_) | Output::Stems(_)) {
+                // The wheel steps the format (or the split).
+                d = d.on_scroll_wheel(cx.listener(move |this, ev: &gpui::ScrollWheelEvent, _, cx| {
                     let dy = f32::from(ev.delta.pixel_delta(px(20.0)).y);
                     if dy.abs() > 0.5 && this.wheel_at.elapsed().as_millis() > 180 {
                         this.wheel_at = Instant::now();
-                        this.cycle_sound(dy < 0.0, cx);
+                        if matches!(o, Output::Stems(_)) {
+                            this.cycle_split(dy < 0.0, cx);
+                        } else {
+                            this.cycle_sound(dy < 0.0, cx);
+                        }
                     }
                 }));
             }
@@ -3596,6 +3628,11 @@ impl Studio {
             .filter(|m| first.as_ref().is_none_or(|r| r.fits(m)))
             .map(|m| {
                 let made = first.as_ref().map(|r| r.clone().with_trim(self.trim_for(m)));
+                // Made just like this already, and still there: send that.
+                if let Some(done) = made.as_ref().and_then(|r| self.already_made(&m.path, r, cx)) {
+                    let sending = Sending { dest: d.clone(), details: details.clone(), first: None };
+                    return (done, Job::Send(sending));
+                }
                 let sending = Sending { dest: d.clone(), details: details.clone(), first: made };
                 (m.path.clone(), Job::Send(sending))
             })
@@ -3607,6 +3644,27 @@ impl Studio {
         });
         self.card = None;
         cx.notify();
+    }
+
+    /// The newest result made from `input` by exactly `recipe` (cut and
+    /// all) that's still on disk: the job list's, so this session's.
+    fn already_made(&self, input: &std::path::Path, recipe: &Recipe, cx: &App) -> Option<PathBuf> {
+        self.batch.read(cx).tasks.iter().rev().find_map(|t| {
+            let State::Done(out) = &t.state else { return None };
+            let made_by = match &t.action {
+                Job::Make(r) => Some(r),
+                Job::Send(s) => s.first.as_ref(),
+                Job::Join(_) => None,
+            }?;
+            (t.input == input && made_by == recipe && out.exists()).then(|| out.clone())
+        })
+    }
+
+    /// For the place hint: whether every file's result is made already.
+    fn all_made(&self, r: &Recipe, cx: &App) -> bool {
+        let mut fits = self.media().filter(|m| r.fits(m)).peekable();
+        fits.peek().is_some()
+            && fits.all(|m| self.already_made(&m.path, &r.clone().with_trim(self.trim_for(m)), cx).is_some())
     }
 
     // ------------------------------------------------------- place settings
@@ -3968,7 +4026,7 @@ impl Studio {
     }
 
     /// What the pointer's over, said in words: (text, is it a warning).
-    fn hover_hint(&self) -> Option<(String, bool)> {
+    fn hover_hint(&self, cx: &App) -> Option<(String, bool)> {
         let fetch = || crate::speech::model_dir().is_none();
         Some(match self.hovered? {
             Hover::Output(o) => {
@@ -3978,6 +4036,9 @@ impl Studio {
                 match self.media().find_map(|m| o.already(m)).filter(|_| pointless) {
                     Some(why) => (why.into(), true),
                     None if o == Output::Join => (format!("all {}, {}", self.fitting(o), o.hint()), false),
+                    None if matches!(o, Output::Stems(_)) && !crate::stems::ready() => {
+                        (format!("{} · the first time sets up Demucs ({})", o.hint(), crate::stems::setup_size()), false)
+                    }
                     None => (o.hint().into(), false),
                 }
             }
@@ -4001,6 +4062,7 @@ impl Studio {
             Hover::Place(di) => {
                 let name = self.dests.get(di).map(|d| d.name.clone()).unwrap_or_default();
                 let what = match self.send_as() {
+                    Some(r) if self.all_made(&r, cx) => format!("the {} already made", r.label()),
                     Some(r) => format!("made {} first", r.label()),
                     None if self.media().count() > 1 => "the originals".into(),
                     None => "the original".into(),
@@ -4105,7 +4167,7 @@ impl Studio {
                 line = line.child(word(format!("· {fit} of {total} files"), 0.45));
             }
         }
-        let hint = match self.hover_hint() {
+        let hint = match self.hover_hint(cx) {
             Some((text, bad)) => div().text_color(if bad { warn } else { white(0.5) }).child(text),
             None => div(),
         };
@@ -5623,6 +5685,7 @@ impl Studio {
             };
             let (status, color): (String, Hsla) = match &task.state {
                 State::Waiting => ("waiting".into(), white(0.3)),
+                State::Running(_) if task.note.is_some() => (format!("{}…", task.note.clone().unwrap_or_default()), white(0.7)),
                 State::Running(Some(_)) => (task.action.label(), white(0.7)),
                 State::Running(None) => (format!("{}…", task.action.label()), white(0.7)),
                 State::Done(out) => {
@@ -5634,7 +5697,7 @@ impl Studio {
                         let more = if task.link.is_some() { " · link copied · click to open" } else { "" };
                         (format!("sent to {to} ✓{more}"), green)
                     } else {
-                        let size = std::fs::metadata(out).map(|m| media::human_size(m.len())).unwrap_or_default();
+                        let size = media::human_size(disk_size(out));
                         let out_name = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                         (format!("→ {out_name} · {size}"), green)
                     }
@@ -5835,4 +5898,25 @@ fn looks_like_media(p: &std::path::Path) -> bool {
 /// Opens the file's folder in Files with the file selected.
 pub fn show_in_files(path: &std::path::Path) {
     crate::platform::reveal(path);
+}
+
+/// An output's droplet: "mp3" and "wav" are the same one, as are the
+/// ways to split stems.
+fn slot_id(o: Output) -> &'static str {
+    match o {
+        Output::Sound(_) => "sound",
+        Output::Stems(_) => "stems",
+        o => o.id(),
+    }
+}
+
+/// A file's size, or everything in a folder (stems).
+fn disk_size(path: &std::path::Path) -> u64 {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_dir() => std::fs::read_dir(path)
+            .map(|d| d.flatten().map(|e| disk_size(&e.path())).sum())
+            .unwrap_or(0),
+        Ok(m) => m.len(),
+        Err(_) => 0,
+    }
 }
