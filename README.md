@@ -5,7 +5,7 @@
 <h1 align="center">Medipulator</h1>
 
 <p align="center">
-  Shrink, trim, convert, caption, clean up, colour and send video and sound,<br>
+  Shrink, trim, convert, caption, clean up, colour, split and send video and sound,<br>
   from one glowing bubble.
 </p>
 
@@ -66,6 +66,7 @@ it by encoding a few real seconds in that preset, not by guessing.
 | **Archive** | HEVC, about half the size at the same look |
 | **MP4 (as is)** | plays anywhere; copied untouched when nothing changes |
 | **Just the sound** | MP3, WAV or FLAC (scroll or click the format) |
+| **Stems** | a song split into its parts (voice, drums, bass…), with a page that plays them together ([below](#stems-a-song-in-parts)) |
 | **Join** | two or more files into one, in the order along the top |
 | **Web loop** | an animated WebP, silent |
 | **WebP** | pictures, smaller |
@@ -159,16 +160,50 @@ it will be watched. **Z** switches to the whole frame.
   <img src="docs/screenshots/compare.png" width="640" alt="Compare quality: the original on the left of the line, Good and small with Colour on the right, with each one's size">
 </p>
 
+### Stems: a song in parts
+
+**Stems** separates a song into its parts with
+[Demucs](https://github.com/adefossez/demucs), on your own computer. Click or
+scroll the chip to choose how:
+
+| Split | Parts |
+|---|---|
+| **4 parts** | voice, drums, bass, and everything else |
+| **4 · finest** | the same four, cleaner, about four times slower |
+| **6 parts** | adds guitar and piano |
+| **voice + band** | the voice, and everything else together |
+
+- **What you get:** a folder beside the song, such as `Song (stems)`. It holds
+  a page (`index.html`) that plays the original and every part together, in
+  step. Each part can be switched on and off, soloed, or turned up and down
+  while it plays, and one switch flips between the original and the parts.
+  Lossless WAVs of each part are in `wav/`.
+- **What's split:** the song as you've changed it. Trims and sound actions
+  (Normalise, EQ, …) are applied first.
+- **Putting it online:** send the folder to an FTP or WebDAV place. The
+  page goes into its own folder there, named after the song, and the link
+  is copied. The WAVs stay at home. Sending the same song again updates it.
+- **A gallery of every song:** the place's folder gets a page listing all
+  the songs sent there, each with its waveform, its parts and a play
+  button, and every song's page links back to it. An `index.html` that's
+  already there and isn't the gallery is left alone.
+- **The first time** sets Demucs up: about 600 MB, or about 3 GB with an
+  NVIDIA card, which splits much faster. On the processor, a three-minute
+  song takes a few minutes.
+
 ### Send to: uploads from inside the app
 
 - **Your own places:** add an FTP, FTPS or WebDAV server with **+**, test the
   connection, and save it. Passwords go in the system keyring, never in a
   file.
 - **One click:** clicking a place sends the original. If an *as* is
-  chosen, it makes that first and sends the result.
+  chosen, it makes that first and sends the result. If that result was
+  just made and is still there, it sends that instead of making it again.
 - **The link:** when a place has a web address, the link to the uploaded file
   is copied for you. Clicking the finished job opens it.
 - **AllinGallery:** a card asks for the title, tags and caption first.
+- **Stems:** a stems folder goes up as a page in its own folder. Medipulator
+  won't write into a folder of that name that holds something else.
 
 <p align="center">
   <img src="docs/screenshots/new-place.png" width="560" alt="The new place card: kind, name, server, user, password, folder and web link">
@@ -255,5 +290,8 @@ Thank you for trying it! Things that would help most:
   INSTALL.md). Updates are signed, and checked by the app itself.
 - **English only:** speech is English only for now.
 - **No SFTP:** places don't support SFTP yet.
+- **Stems** are new: tried on Linux, on the processor, with 4 parts and
+  voice + band. Not yet on Mac or Windows, or with 4 · finest and 6 parts.
+  AllinGallery can't take a stems folder.
 - **Effects on the graphics card:** filters run on the processor; the card
   decodes and encodes.

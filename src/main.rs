@@ -29,6 +29,7 @@ mod level;
 mod recipe;
 mod sound;
 mod speech;
+mod stems;
 mod spring;
 mod studio;
 mod update;
@@ -130,6 +131,7 @@ private key written to {}", out.display()),
                         job::Update::Done(Ok(out)) => eprintln!("\r{path}: done → {}", out.display()),
                         job::Update::Done(Err(e)) => eprintln!("\r{path}: failed: {e}"),
                         job::Update::Link(l) => eprintln!("\r{path}: at {l}"),
+                        job::Update::Note(n) => eprintln!("\r{path}: {n}"),
                     }
                 }
             }
@@ -151,7 +153,7 @@ private key written to {}", out.display()),
                     job::Update::Progress(p) => eprint!("\rjoin: {:>3.0}%", p.unwrap_or(0.0) * 100.0),
                     job::Update::Done(Ok(out)) => eprintln!("\rjoin: done → {}", out.display()),
                     job::Update::Done(Err(e)) => eprintln!("\rjoin: failed: {e}"),
-                    job::Update::Link(_) => {}
+                    job::Update::Link(_) | job::Update::Note(_) => {}
                 }
             }
         }
@@ -205,6 +207,39 @@ private key written to {}", out.display()),
             let r = speech::download(&format!("{}/vocab.txt", speech::MODEL_URL), &to, |f| eprint!("\r{:.0}%", f * 100.0));
             println!("\n{r:?} {:?}", std::fs::metadata(&to).map(|m| m.len()));
         }
+        // Sets Demucs up afresh: `stems-setup card` for the graphics card's
+        // PyTorch (a big download), `stems-setup processor`, or neither for
+        // the best that can be had.
+        Some("stems-setup") => {
+            let want = match args.get(1).map(String::as_str) {
+                Some("card") => stems::Want::Card,
+                Some("processor") => stems::Want::Processor,
+                _ => stems::Want::Best,
+            };
+            match stems::setup(want, |n| eprintln!("{n}"), |p| if let Some(p) = p { eprint!("\r{:.0}%", p * 100.0) }) {
+                Ok(py) => println!("Demucs is ready: {}", py.display()),
+                Err(e) => fail(e),
+            }
+        }
+        // Sends a file or a stems folder to a place, here in the terminal:
+        // `send-to "Pony Stem" "Song (stems)"`.
+        Some("send-to") => {
+            let place = find_place(args.get(1));
+            let Some(path) = args.get(2) else { fail(anyhow::anyhow!("send what?")) };
+            match place.send(std::path::Path::new(path), &Default::default(), |p| {
+                if let Some(p) = p {
+                    eprint!("\r{:.0}%", p * 100.0)
+                }
+            }) {
+                Ok(link) => println!("\nsent{}", link.map(|l| format!(": {l}")).unwrap_or_default()),
+                Err(e) => fail(e),
+            }
+        }
+        // Rewrites a place's list of stems songs and its gallery page.
+        Some("stems-gallery") => match find_place(args.get(1)).refresh_gallery(None) {
+            Ok(n) => println!("the gallery lists {n} song{}", if n == 1 { "" } else { "s" }),
+            Err(e) => fail(e),
+        },
         Some("placetest") => {
             let d = dest::load().into_iter().find(|d| d.name == args[1]).expect("no such place");
             println!("{:?}", d.test(args.get(2).map(String::as_str)));
@@ -381,6 +416,17 @@ fn parse_job(s: &str) -> Option<Job> {
         });
     }
     recipe::Recipe::parse(s).map(Job::Make)
+}
+
+/// A place by its name (or part of it), for the terminal commands.
+fn find_place(name: Option<&String>) -> dest::Destination {
+    let Some(name) = name.map(|n| n.to_lowercase()) else { fail(anyhow::anyhow!("which place?")) };
+    let places = dest::load();
+    let exact = places.iter().find(|d| d.name.to_lowercase() == name);
+    match exact.or_else(|| places.iter().find(|d| d.name.to_lowercase().contains(&name))) {
+        Some(d) => d.clone(),
+        None => fail(anyhow::anyhow!("there's no place called {name}")),
+    }
 }
 
 fn quit_when_last_window_closes(cx: &mut App) {
