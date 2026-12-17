@@ -69,19 +69,24 @@ pub fn tool_low(name: &str, low: bool) -> Command {
     #[cfg(windows)]
     if low {
         use std::os::windows::process::CommandExt as _;
+        // creation_flags replaces what quiet() set, so keep the no-window
+        // flag alongside: without it every background ffmpeg flashes a
+        // console window.
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-        c.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+        c.creation_flags(BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW);
     }
     let _ = low;
     c
 }
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Hides the console window a command would otherwise flash on Windows.
 pub fn quiet(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd

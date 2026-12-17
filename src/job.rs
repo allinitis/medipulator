@@ -728,6 +728,7 @@ fn join(parts: &[(PathBuf, Trim)], tx: &async_channel::Sender<Update>) -> Result
     let mut result = Ok(());
     for encoder in encoders {
         let mut cmd = Command::new(base.get_program());
+        crate::platform::quiet(&mut cmd);
         cmd.args(base.get_args());
         if video {
             cmd.args(["-map", "[v]", "-map", "[a]"]).args(&encoder);
